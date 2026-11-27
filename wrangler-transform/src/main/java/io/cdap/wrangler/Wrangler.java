@@ -403,7 +403,10 @@ public class Wrangler extends Transform<StructuredRecord, StructuredRecord> impl
       if (PRECONDITION_LANGUAGE_JEXL.equalsIgnoreCase(config.getPreconditionLanguage())
         && checkPreconditionNotEmpty(false)) {
         try {
-          condition = new Precondition(config.getPreconditionJEXL());
+          DirectiveConfig directiveConfig = getSystemDirectiveConfigFromRuntimeArgs(context);
+          boolean jexlAllowlistEnabled = Feature.WRANGLER_JEXL_ALLOWLIST.isEnabled(context);
+          DirectiveContext directiveContext = new ConfigDirectiveContext(directiveConfig, jexlAllowlistEnabled);
+          condition = new Precondition(config.getPreconditionJEXL(), directiveContext);
         } catch (Exception e) {
           String errorReason = "Failed to evaluate precondition due to an invalid JEXL expression.";
           throw WranglerErrorUtil.getProgramFailureExceptionDetailsFromChain(e, errorReason, null,
