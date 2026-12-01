@@ -32,7 +32,6 @@ import io.cdap.cdap.api.service.http.HttpServiceRequest;
 import io.cdap.cdap.api.service.http.HttpServiceResponder;
 import io.cdap.cdap.api.service.http.SystemHttpServiceContext;
 import io.cdap.cdap.internal.io.SchemaTypeAdapter;
-import io.cdap.cdap.proto.id.NamespaceId;
 import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.cdap.spi.data.transaction.TransactionRunners;
 import io.cdap.wrangler.PropertyIds;
@@ -869,10 +868,9 @@ public class DirectivesHandler extends AbstractDirectiveHandler {
   @Path("info")
   @TransactionPolicy(value = TransactionControl.EXPLICIT)
   public void capabilities(HttpServiceRequest request, HttpServiceResponder responder) {
-    respond(request, responder, () -> {
-      accessEnforcer.enforceNamespaceForWorkspace(NamespaceId.SYSTEM.getNamespace(), StandardPermission.GET);
-      return new ServiceResponse<>(ProjectInfo.getProperties());
-    });
+    // Build info holds no tenant data, so it is not gated on a permission in the system namespace.
+    // Namespace-scoped users are not granted access to the system namespace.
+    respond(request, responder, () -> new ServiceResponse<>(ProjectInfo.getProperties()));
   }
 
   /**
@@ -1017,10 +1015,8 @@ public class DirectivesHandler extends AbstractDirectiveHandler {
   @Path("charsets")
   @TransactionPolicy(value = TransactionControl.EXPLICIT)
   public void charsets(HttpServiceRequest request, HttpServiceResponder responder) {
-    respond(request, responder, () -> {
-      accessEnforcer.enforceNamespaceForWorkspace(NamespaceId.SYSTEM.getNamespace(), StandardPermission.GET);
-      return new ServiceResponse<>(Charset.availableCharsets().keySet());
-    });
+    // The JVM charset list holds no tenant data, so it is not gated on a permission in the system namespace.
+    respond(request, responder, () -> new ServiceResponse<>(Charset.availableCharsets().keySet()));
   }
 
   /**
