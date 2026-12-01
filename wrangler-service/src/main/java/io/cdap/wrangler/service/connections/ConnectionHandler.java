@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,9 +63,9 @@ import javax.ws.rs.QueryParam;
  * This service exposes REST APIs for managing the lifecycle of a connection in the connection store.
  *
  * <p>Because this legacy handler is deprecated, read endpoints ({@code get}, {@code properties},
- * {@code clone}) require {@link StandardPermission#USE}, {@code list} omits connections the caller
- * cannot {@code USE}, and {@code updateProp} redacts returned properties when the caller lacks
- * {@code USE}.
+ * {@code clone}) require both {@link StandardPermission#GET} and {@link StandardPermission#USE},
+ * {@code list} omits connections the caller cannot {@code USE}, and {@code updateProp} redacts
+ * returned properties when the caller lacks {@code USE}.
  */
 @Deprecated
 public class ConnectionHandler extends AbstractWranglerHandler {
@@ -72,6 +73,8 @@ public class ConnectionHandler extends AbstractWranglerHandler {
   private static final String CONNECTION_TYPE_CONFIG = "connectionTypeConfig";
   private static final Gson GSON = new Gson();
   private static final String ALL_TYPES = "*";
+  private static final Set<StandardPermission> GET_AND_USE =
+    Collections.unmodifiableSet(EnumSet.of(StandardPermission.GET, StandardPermission.USE));
 
   private ConnectionTypeConfig connectionTypeConfig;
   private List<ConnectionTypeInfo> enabledConnectionTypes;
@@ -322,7 +325,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
   public void get(HttpServiceRequest request, HttpServiceResponder responder,
                   @PathParam("context") String namespace, @PathParam("id") String id) {
     respond(request, responder, namespace, ns -> {
-      accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.USE);
+      accessEnforcer.enforceConnection(ns.getName(), id, GET_AND_USE);
       return getConnection(new NamespacedId(ns, id));
     });
   }
@@ -340,7 +343,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
   public void properties(HttpServiceRequest request, HttpServiceResponder responder,
                          @PathParam("context") String namespace, @PathParam("id") String id) {
     respond(request, responder, namespace, ns -> {
-      accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.USE);
+      accessEnforcer.enforceConnection(ns.getName(), id, GET_AND_USE);
       return getConnection(new NamespacedId(ns, id)).getProperties();
     });
   }
@@ -360,23 +363,22 @@ public class ConnectionHandler extends AbstractWranglerHandler {
                          @QueryParam("key") String key, @QueryParam("value") String value) {
     respond(request, responder, namespace, ns -> {
       accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.UPDATE);
+      boolean canUse = accessEnforcer.isConnectionAuthorized(ns.getName(), id, StandardPermission.USE);
 
       NamespacedId namespacedId = new NamespacedId(ns, id);
-      return TransactionRunners.run(getContext(), context -> {
+      ConnectionMeta updatedMeta = TransactionRunners.run(getContext(), context -> {
         ConnectionStore store = ConnectionStore.get(context);
         Connection connection = store.get(namespacedId);
         ensureNotPreconfigured(connection, "update", id);
 
-        ConnectionMeta updatedMeta = ConnectionMeta.builder(connection)
+        ConnectionMeta updated = ConnectionMeta.builder(connection)
           .putProperty(key, value)
           .build();
-        store.update(namespacedId, updatedMeta);
-        Map<String, String> responseProps = accessEnforcer.isConnectionAuthorized(ns.getName(), id,
-                                                                                  StandardPermission.USE)
-          ? updatedMeta.getProperties()
-          : Collections.emptyMap();
-        return new ServiceResponse<>(responseProps);
+        store.update(namespacedId, updated);
+        return updated;
       });
+      Map<String, String> responseProps = canUse ? updatedMeta.getProperties() : Collections.emptyMap();
+      return new ServiceResponse<>(responseProps);
     });
   }
 
@@ -393,7 +395,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
   public void clone(HttpServiceRequest request, HttpServiceResponder responder,
                     @PathParam("context") String namespace, @PathParam("id") String id) {
     respond(request, responder, namespace, ns -> {
-      accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.USE);
+      accessEnforcer.enforceConnection(ns.getName(), id, GET_AND_USE);
       Connection connection = getConnection(new NamespacedId(ns, id));
       ConnectionMeta clone = ConnectionMeta.builder(connection)
         .setName(connection.getName() + "_Clone")
