@@ -21,6 +21,7 @@ import io.cdap.cdap.api.Admin;
 import io.cdap.cdap.api.NamespaceSummary;
 import io.cdap.cdap.api.ServiceDiscoverer;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
+import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.metrics.Metrics;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.http.HttpServiceHandlerSpecification;
@@ -364,15 +365,15 @@ public class WranglerAuthEnforcementTest {
                         denyEnforcer.getLastCall());
 
     assertEndpointForbidden(status -> handler.get(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
                         denyEnforcer.getLastCall());
 
     assertEndpointForbidden(status -> handler.properties(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
                         denyEnforcer.getLastCall());
 
     assertEndpointForbidden(status -> handler.clone(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
                         denyEnforcer.getLastCall());
 
     assertEndpointForbidden(status -> handler.update(request, createMockResponder(status), TEST_NS, "c1"));
@@ -457,6 +458,35 @@ public class WranglerAuthEnforcementTest {
     listOnlyHandler.list(request, createMockResponder(listStatus, listBody), TEST_NS, "*");
     Assert.assertEquals(HttpURLConnection.HTTP_OK, listStatus.get());
     Assert.assertTrue(((ConnectionResponse<?>) listBody.get()).getValues().isEmpty());
+
+    // 6. Verify get/properties/clone require BOTH GET and USE (GET-only and USE-only both fail 403)
+    RecordingAccessEnforcer getOnlyEnforcer =
+      new RecordingAccessEnforcer(permission -> permission == StandardPermission.GET);
+    ConnectionHandler getOnlyHandler = createConnectionHandler(config, getOnlyEnforcer, true);
+    assertEndpointForbidden(s -> getOnlyHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, preconfiguredId), StandardPermission.USE),
+                        getOnlyEnforcer.getLastCall());
+    assertEndpointForbidden(s -> getOnlyHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    assertEndpointForbidden(s -> getOnlyHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
+
+    RecordingAccessEnforcer useOnlyEnforcer =
+      new RecordingAccessEnforcer(permission -> permission == StandardPermission.USE);
+    ConnectionHandler useOnlyHandler = createConnectionHandler(config, useOnlyEnforcer, true);
+    assertEndpointForbidden(s -> useOnlyHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, preconfiguredId), StandardPermission.GET),
+                        useOnlyEnforcer.getLastCall());
+    assertEndpointForbidden(s -> useOnlyHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    assertEndpointForbidden(s -> useOnlyHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
+
+    ContextAccessEnforcer getAndUseEnforcer = new RecordingAccessEnforcer(
+      permission -> permission == StandardPermission.GET || permission == StandardPermission.USE);
+    ConnectionHandler getAndUseHandler = createConnectionHandler(config, getAndUseEnforcer, true);
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
   }
 
   @Test
@@ -533,9 +563,10 @@ public class WranglerAuthEnforcementTest {
     Map<String, String> returnedProps =
       (Map<String, String>) ((ServiceResponse<?>) allowUpdateBody.get()).getValues().iterator().next();
     Assert.assertEquals("user-secret-val", returnedProps.get("secret"));
+    Assert.assertEquals("v", returnedProps.get("k"));
     Assert.assertEquals("v2", returnedProps.get("k2"));
 
-    // 4. Non-UnauthorizedException AccessException on USE fails closed with 500
+    // 4. Non-UnauthorizedException AccessException on USE fails closed with 500 without leaking secrets
     RecordingAccessEnforcer failingUseEnforcer = new RecordingAccessEnforcer(false) {
       @Override
       public void enforce(EntityId entity, Permission permission) throws AccessException {
@@ -548,6 +579,58 @@ public class WranglerAuthEnforcementTest {
     ConnectionHandler failingUseHandler = createConnectionHandler(listConfig, failingUseEnforcer, true);
     assertEndpointStatus(HttpURLConnection.HTTP_INTERNAL_ERROR,
                          s -> failingUseHandler.list(request, createMockResponder(s), listNs, "*"));
+
+    AtomicInteger failUpdateStatus = new AtomicInteger();
+    AtomicReference<Object> failUpdateBody = new AtomicReference<>();
+    failingUseHandler.updateProp(request, createMockResponder(failUpdateStatus, failUpdateBody),
+                                 listNs, "user_secret", "k3", "v3");
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, failUpdateStatus.get());
+    Assert.assertFalse(GSON.toJson(failUpdateBody.get()).contains("user-secret-val"));
+  }
+
+  @Test
+  public void testAbstractWranglerHandlerInvalidMacroSanitization() throws Exception {
+    TestWranglerHandler handler = new TestWranglerHandler();
+    handler.initialize(createMockContext(new RecordingAccessEnforcer(false), true));
+    HttpServiceRequest request = createMockRequest("{}");
+    InvalidMacroException macroEx =
+      new InvalidMacroException("leaked-secret-value", new RuntimeException("leaked-cause-secret"));
+
+    // Overload 1: respond(request, responder, callable)
+    AtomicInteger s1 = new AtomicInteger();
+    AtomicReference<Object> b1 = new AtomicReference<>();
+    handler.callRespondNoNamespace(request, createMockResponder(s1, b1), () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s1.get());
+    String json1 = GSON.toJson(b1.get());
+    Assert.assertTrue(json1.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json1.contains("leaked-secret-value"));
+    Assert.assertFalse(json1.contains("leaked-cause-secret"));
+
+    // Overload 2: respond(responder, namespace, NamespacedResponderRunnable) (v2)
+    AtomicInteger s2 = new AtomicInteger();
+    AtomicReference<Object> b2 = new AtomicReference<>();
+    handler.callRespondConsumer(createMockResponder(s2, b2), TEST_NS, () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s2.get());
+    String json2 = GSON.toJson(b2.get());
+    Assert.assertTrue(json2.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json2.contains("leaked-secret-value"));
+    Assert.assertFalse(json2.contains("leaked-cause-secret"));
+
+    // Overload 3: respond(request, responder, namespace, NamespacedResponder) (delegates to overload 1)
+    AtomicInteger s3 = new AtomicInteger();
+    AtomicReference<Object> b3 = new AtomicReference<>();
+    handler.callRespondFunction(request, createMockResponder(s3, b3), TEST_NS, () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s3.get());
+    String json3 = GSON.toJson(b3.get());
+    Assert.assertTrue(json3.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json3.contains("leaked-secret-value"));
+    Assert.assertFalse(json3.contains("leaked-cause-secret"));
   }
 
   @Test
