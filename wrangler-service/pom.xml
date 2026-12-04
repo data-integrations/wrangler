@@ -63,6 +63,12 @@
         <type>pom</type>
         <scope>import</scope>
       </dependency>
+      <!-- Pin Guava above libraries-bom (26.93.0 ships Guava 33.6.0-jre). -->
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>guava</artifactId>
+        <version>${guava.version}</version>
+      </dependency>
       <dependency>
         <groupId>com.google.cloud</groupId>
         <artifactId>libraries-bom</artifactId>
@@ -79,10 +85,10 @@
       <artifactId>azure-data-lake-store-sdk</artifactId>
       <version>2.3.3</version>
     </dependency>
-    <!-- Version comes from libraries-bom: gax 2.x and grpc 1.85 need Guava 33. -->
     <dependency>
       <groupId>com.google.guava</groupId>
       <artifactId>guava</artifactId>
+      <version>${guava.version}</version>
     </dependency>
     <dependency>
       <groupId>io.cdap.wrangler</groupId>
