@@ -18,6 +18,7 @@ package io.cdap.wrangler.service.common;
 
 import com.google.gson.JsonSyntaxException;
 import io.cdap.cdap.api.NamespaceSummary;
+import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.service.http.AbstractSystemHttpServiceHandler;
 import io.cdap.cdap.api.service.http.HttpServiceRequest;
 import io.cdap.cdap.api.service.http.HttpServiceResponder;
@@ -153,7 +154,7 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
    *
    * If the callable throws a {@link StatusCodeException}, the exception's status code and message will be used
    * to create the response.
-   * If a {@link JsonSyntaxException} is thrown, a 400 response will be sent.
+   * If a {@link JsonSyntaxException} or {@link InvalidMacroException} is thrown, a 400 response will be sent.
    * If an {@link UnauthorizedException} is thrown, its status code (403) will be sent.
    * If anything else is thrown, a 500 response will be sent.
    * If nothing is thrown, the result of the callable will be sent as json.
@@ -174,6 +175,10 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
         new ServiceResponse<>(e.getErrorRecords(), false, e.getMessage()));
     } catch (JsonSyntaxException e) {
       responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST, new ServiceResponse<Void>(e.getMessage()));
+    } catch (InvalidMacroException e) {
+      // Return a static message without logging the exception message or cause so resolved
+      // nested macro values cannot leak into HTTP responses or server logs.
+      responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST, new ServiceResponse<Void>("Failed to evaluate macro."));
     } catch (UnauthorizedException e) {
       responder.sendJson(e.getStatusCode(), new ServiceResponse<Void>(e.getMessage()));
     } catch (Throwable t) {
@@ -187,7 +192,7 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
    *
    * If the callable throws a {@link StatusCodeException}, the exception's status code and message will be used
    * to create the response.
-   * If a {@link JsonSyntaxException} is thrown, a 400 response will be sent.
+   * If a {@link JsonSyntaxException} or {@link InvalidMacroException} is thrown, a 400 response will be sent.
    * If an {@link UnauthorizedException} is thrown, its status code (403) will be sent.
    * If anything else is thrown, a 500 response will be sent.
    * If nothing is thrown, the result of the callable will be sent as json.
@@ -233,6 +238,11 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
     } catch (JsonSyntaxException e) {
       responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST,
                          new io.cdap.wrangler.proto.workspace.v2.ServiceResponse<>(e.getMessage()));
+    } catch (InvalidMacroException e) {
+      // Return a static message without logging the exception message or cause so resolved
+      // nested macro values cannot leak into HTTP responses or server logs.
+      responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST,
+                         new io.cdap.wrangler.proto.workspace.v2.ServiceResponse<>("Failed to evaluate macro."));
     } catch (RemoteExecutionException e) {
       responder.sendJson(getErrorCode(e.getCause().getRemoteExceptionClassName()),
                          new io.cdap.wrangler.proto.workspace.v2.ServiceResponse<>(e.getMessage()));
@@ -257,7 +267,7 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
    *
    * If the callable throws a {@link StatusCodeException}, the exception's status code and message will be used
    * to create the response.
-   * If a {@link JsonSyntaxException} is thrown, a 400 response will be sent.
+   * If a {@link JsonSyntaxException} or {@link InvalidMacroException} is thrown, a 400 response will be sent.
    * If an {@link UnauthorizedException} is thrown, its status code (403) will be sent.
    * If anything else is thrown, a 500 response will be sent.
    * If nothing is thrown, the result of the callable will be sent as json.
@@ -287,22 +297,8 @@ public class AbstractWranglerHandler extends AbstractSystemHttpServiceHandler {
       return;
     }
 
-    try {
-      T results = callable.respond(new Namespace(namespaceSummary.getName(), namespaceSummary.getGeneration()));
-      responder.sendJson(results);
-    } catch (StatusCodeException e) {
-      responder.sendJson(e.getCode(), new ServiceResponse<>(e.getMessage()));
-    } catch (ErrorRecordsException e) {
-      responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST,
-          new ServiceResponse<>(e.getErrorRecords(), false, e.getMessage()));
-    } catch (JsonSyntaxException e) {
-      responder.sendJson(HttpURLConnection.HTTP_BAD_REQUEST, new ServiceResponse<Void>(e.getMessage()));
-    } catch (UnauthorizedException e) {
-      responder.sendJson(e.getStatusCode(), new ServiceResponse<Void>(e.getMessage()));
-    } catch (Throwable t) {
-      LOG.warn("Error processing {} {}, resulting in a 500 response.", request.getMethod(), request.getRequestURI(), t);
-      responder.sendJson(HttpURLConnection.HTTP_INTERNAL_ERROR, new ServiceResponse<Void>(t.getMessage()));
-    }
+    respond(request, responder,
+            () -> callable.respond(new Namespace(namespaceSummary.getName(), namespaceSummary.getGeneration())));
   }
 
   /**
