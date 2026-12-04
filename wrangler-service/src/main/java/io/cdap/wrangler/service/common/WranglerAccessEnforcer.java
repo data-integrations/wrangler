@@ -195,6 +195,20 @@ public class WranglerAccessEnforcer {
   }
 
   /**
+   * Returns {@code true} if the caller has all {@code permissions} on the connection in a single
+   * authorization check, or {@code false} if authorization is denied. Non-authorization
+   * {@code AccessException} failures still propagate.
+   */
+  public boolean isConnectionAuthorized(String namespace, String connectionId, Set<StandardPermission> permissions) {
+    try {
+      enforceConnection(namespace, connectionId, permissions);
+      return true;
+    } catch (UnauthorizedException e) {
+      return false;
+    }
+  }
+
+  /**
    * Enforces {@code permission} on {@code namespace} for its artifact children, such as when listing
    * them. Always enforced.
    */

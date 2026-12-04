@@ -266,7 +266,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
         });
       });
       List<Connection> usableConnections = connections.stream()
-        .filter(conn -> accessEnforcer.isConnectionAuthorized(ns.getName(), conn.getId(), StandardPermission.USE))
+        .filter(conn -> accessEnforcer.isConnectionAuthorized(ns.getName(), conn.getId(), GET_AND_USE))
         .collect(Collectors.toList());
       return new ConnectionResponse<>(usableConnections,
                                       getDefaultConnection(usableConnections, connectionTypeConfig));
@@ -363,7 +363,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
                          @QueryParam("key") String key, @QueryParam("value") String value) {
     respond(request, responder, namespace, ns -> {
       accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.UPDATE);
-      boolean canUse = accessEnforcer.isConnectionAuthorized(ns.getName(), id, StandardPermission.USE);
+      boolean canReadProperties = accessEnforcer.isConnectionAuthorized(ns.getName(), id, GET_AND_USE);
 
       NamespacedId namespacedId = new NamespacedId(ns, id);
       ConnectionMeta updatedMeta = TransactionRunners.run(getContext(), context -> {
@@ -377,7 +377,7 @@ public class ConnectionHandler extends AbstractWranglerHandler {
         store.update(namespacedId, updated);
         return updated;
       });
-      Map<String, String> responseProps = canUse ? updatedMeta.getProperties() : Collections.emptyMap();
+      Map<String, String> responseProps = canReadProperties ? updatedMeta.getProperties() : Collections.emptyMap();
       return new ServiceResponse<>(responseProps);
     });
   }
