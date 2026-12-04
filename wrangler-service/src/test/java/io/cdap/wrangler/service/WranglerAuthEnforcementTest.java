@@ -890,10 +890,6 @@ public class WranglerAuthEnforcementTest {
     Assert.assertEquals(new EnforceCall(new WorkspaceEntityId(TEST_NS, "ws1"), StandardPermission.UPDATE),
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
-      status -> directivesHandler.capabilities(request, createMockResponder(status)));
-    Assert.assertEquals(new EnforceCall(NamespaceId.SYSTEM, StandardPermission.GET),
-                        denyEnforcer.getLastCall());
-    assertEndpointForbidden(
       status -> directivesHandler.usage(request, createMockResponder(status), TEST_NS));
     Assert.assertEquals(new EnforceCall(new NamespaceId(TEST_NS), StandardPermission.GET),
                         denyEnforcer.getLastCall());
@@ -908,10 +904,6 @@ public class WranglerAuthEnforcementTest {
     assertEndpointForbidden(
       status -> directivesHandler.directivesReload(request, createMockResponder(status), TEST_NS));
     Assert.assertEquals(new EnforceCall(new NamespaceId(TEST_NS), StandardPermission.GET),
-                        denyEnforcer.getLastCall());
-    assertEndpointForbidden(
-      status -> directivesHandler.charsets(request, createMockResponder(status)));
-    Assert.assertEquals(new EnforceCall(NamespaceId.SYSTEM, StandardPermission.GET),
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> directivesHandler.uploadConfig(request, createMockResponder(status)));
@@ -1004,16 +996,35 @@ public class WranglerAuthEnforcementTest {
       status -> recipeHandler.updateRecipe(request, createMockResponder(status), TEST_NS, "r1"));
     Assert.assertEquals(new EnforceCall(new RecipeEntityId(TEST_NS, "r1"), StandardPermission.UPDATE),
                         denyEnforcer.getLastCall());
+  }
 
-    // Verify WRANGLER_WORKSPACE_AUTH_CHECK=false disables the 6 legacy DirectivesHandler metadata checks
-    RecordingAccessEnforcer wsDisabledEnforcer = new RecordingAccessEnforcer(true);
-    DirectivesHandler wsDisabledHandler = new DirectivesHandler();
-    wsDisabledHandler.initialize(createMockContext(wsDisabledEnforcer, false));
-    assertEndpointStatus(HttpURLConnection.HTTP_OK,
-                         status -> wsDisabledHandler.capabilities(request, createMockResponder(status)));
-    assertEndpointStatus(HttpURLConnection.HTTP_OK,
-                         status -> wsDisabledHandler.charsets(request, createMockResponder(status)));
-    Assert.assertNull(wsDisabledEnforcer.getLastCall());
+  @Test
+  public void testInfoAndCharsetsDoNotRequirePermissions() throws Exception {
+    HttpServiceRequest request = createMockRequest("{}");
+    // GET /info and GET /charsets return build info and the JVM charset list, which hold no tenant data.
+    // They must not enforce any permission (in particular none on the system namespace, which
+    // namespace-scoped users cannot read), whether or not WRANGLER_WORKSPACE_AUTH_CHECK is enabled.
+    for (boolean featureFlagsEnabled : new boolean[]{true, false}) {
+      RecordingAccessEnforcer denyEnforcer = new RecordingAccessEnforcer(true);
+      DirectivesHandler handler = new DirectivesHandler();
+      handler.initialize(createMockContext(denyEnforcer, featureFlagsEnabled));
+      assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                           status -> handler.capabilities(request, createMockResponder(status)));
+      assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                           status -> handler.charsets(request, createMockResponder(status)));
+      Assert.assertTrue(denyEnforcer.getCalls().isEmpty());
+    }
+
+    // Other endpoints on the same handler are still protected by the same deny-all enforcer.
+    RecordingAccessEnforcer denyEnforcer = new RecordingAccessEnforcer(true);
+    DirectivesHandler handler = new DirectivesHandler();
+    handler.initialize(createMockContext(denyEnforcer, true));
+    assertEndpointForbidden(status -> handler.usage(request, createMockResponder(status), TEST_NS));
+    Assert.assertEquals(new EnforceCall(new NamespaceId(TEST_NS), StandardPermission.GET),
+                        denyEnforcer.getLastCall());
+    assertEndpointForbidden(status -> handler.get(request, createMockResponder(status), TEST_NS, "ws1"));
+    Assert.assertEquals(new EnforceCall(new WorkspaceEntityId(TEST_NS, "ws1"), StandardPermission.GET),
+                        denyEnforcer.getLastCall());
   }
 
   @Test
