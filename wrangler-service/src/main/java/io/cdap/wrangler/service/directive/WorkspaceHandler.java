@@ -52,6 +52,7 @@ import io.cdap.wrangler.api.RecipeException;
 import io.cdap.wrangler.api.RemoteDirectiveResponse;
 import io.cdap.wrangler.api.Row;
 import io.cdap.wrangler.api.TransientVariableScope;
+import io.cdap.wrangler.api.parser.DirectiveName;
 import io.cdap.wrangler.parser.ConfigDirectiveContext;
 import io.cdap.wrangler.parser.DirectiveClass;
 import io.cdap.wrangler.parser.GrammarWalker;
@@ -394,8 +395,14 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
       WorkspaceDetail detail = wsStore.getWorkspaceDetail(wsId);
       List<String> directives = new ArrayList<>(detail.getWorkspace().getDirectives());
       UserDirectivesCollector userDirectivesCollector = new UserDirectivesCollector();
-      List<Row> result = executeDirectives(ns.getName(), directives, detail, userDirectivesCollector);
-      userDirectivesCollector.addLoadDirectivesPragma(directives);
+      List<String> resolvedDirectives = new ArrayList<>();
+      List<Row> result = executeDirectives(ns.getName(), directives, detail, (command, tokenGroup) -> {
+        userDirectivesCollector.visit(command, tokenGroup);
+        String source = tokenGroup.getSourceInfo().getSource();
+        String original = ((DirectiveName) tokenGroup.get(0)).value();
+        resolvedDirectives.add(command.equals(original) ? source : command + source.substring(original.length()));
+      });
+      userDirectivesCollector.addLoadDirectivesPragma(resolvedDirectives);
 
       Schema outputSchema;
       if (schemaManagementEnabled) {
@@ -409,13 +416,13 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
       // check if the rows are empty before going to create a record schema, it will result in a 400 if empty fields
       // are passed to a record type schema
       DirectiveConfig directiveConfig = getDirectiveConfig();
-      Map<String, String> properties = ImmutableMap.of("directives", String.join("\n", directives),
+      Map<String, String> properties = ImmutableMap.of("directives", String.join("\n", resolvedDirectives),
                                                        "field", "*",
                                                        "precondition", "false",
                                                        "workspaceId", workspaceId,
                                                        "directiveConfig", GSON.toJson(directiveConfig));
 
-      Set<StageSpec> srcSpecs = getSourceSpecs(detail, directives);
+      Set<StageSpec> srcSpecs = getSourceSpecs(detail, resolvedDirectives);
 
       ArtifactSummary wrangler = composite.getLatestWranglerArtifact();
       responder.sendString(GSON.toJson(new WorkspaceSpec(
