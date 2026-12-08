@@ -19,10 +19,18 @@ package io.cdap.wrangler.service.directive;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
+import io.cdap.cdap.api.service.http.HttpServiceRequest;
+import io.cdap.wrangler.RequestExtractor;
+import io.cdap.wrangler.api.DirectiveConfig;
 import io.cdap.wrangler.dataset.workspace.RequestDeserializer;
+import io.cdap.wrangler.proto.BadRequestException;
 import io.cdap.wrangler.proto.Request;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Tests Request Parsing.
@@ -145,5 +153,28 @@ public class RequestTest {
     Assert.assertNotNull(request);
     Assert.assertNull(request.getRecipe().getName());
     Assert.assertNull(request.getRecipe().getSave());
+  }
+
+  @Test
+  public void testInvalidDirectiveConfigThrowsBadRequest() {
+    String[] invalidPayloads = new String[] {
+      "{\"jexlConfiguration\":{\"jexlAllowlistEnabled\":true,"
+          + "\"jexlAllowlist\":[{\"className\":\"123Invalid\",\"methods\":[\"*\"],\"properties\":[\"*\"]}]}}",
+      "{\"jexlConfiguration\":\"not-an-object\"}",
+      "[]"
+    };
+    for (String payload : invalidPayloads) {
+      HttpServiceRequest req = (HttpServiceRequest) Proxy.newProxyInstance(
+          HttpServiceRequest.class.getClassLoader(),
+          new Class<?>[]{HttpServiceRequest.class},
+          (proxy, method, args) -> "getContent".equals(method.getName())
+              ? ByteBuffer.wrap(payload.getBytes(StandardCharsets.UTF_8)) : null);
+      try {
+        new RequestExtractor(req).getContent("UTF-8", DirectiveConfig.class);
+        Assert.fail("Expected BadRequestException for payload: " + payload);
+      } catch (BadRequestException expected) {
+        Assert.assertEquals(400, expected.getCode());
+      }
+    }
   }
 }
