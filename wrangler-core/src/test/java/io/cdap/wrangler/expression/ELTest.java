@@ -225,6 +225,16 @@ public class ELTest {
       Assert.assertTrue(e.getMessage().contains("line '0' and column '0'"));
     }
 
+    // Empty method name should omit detail without introducing extra whitespace.
+    JexlException.Method emptyMethodViolation =
+        new JexlException.Method(new JexlInfo("body.()", 1, 5), "", null);
+    try {
+      EL.checkJexlPermissionViolation(emptyMethodViolation, "body.()", true);
+      Assert.fail("Expected ELPermissionException for empty method violation");
+    } catch (ELPermissionException e) {
+      Assert.assertTrue(e.getMessage(), e.getMessage().contains("column '5'. Make sure"));
+    }
+
     // No-op when allowlist is disabled or exception is not a method/property violation.
     EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", false);
     EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);

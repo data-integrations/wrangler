@@ -46,6 +46,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -208,33 +209,34 @@ public final class EL {
   public static void checkJexlPermissionViolation(
       JexlException e, String expression, boolean allowlistEnabled) {
     if (isJexlPermissionViolation(e, allowlistEnabled)) {
-      String blockedErrorDetail = getBlockedDetail(e);
+      String blockedErrorDetail = getBlockedDetail(e).map(detail -> " " + detail).orElse("");
       throw new ELPermissionException(
           String.format(
               "%s%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                   + "methods, and properties.",
               formatBaseErrorMessage(e, expression),
-              blockedErrorDetail != null ? " " + blockedErrorDetail : ""),
+              blockedErrorDetail),
           e);
     }
   }
 
-  @Nullable
-  private static String getBlockedDetail(JexlException e) {
+  private static Optional<String> getBlockedDetail(JexlException e) {
     if (e.getCause() != null) {
-      return null;
+      return Optional.empty();
     }
     if (e instanceof JexlException.Method) {
       String method = ((JexlException.Method) e).getMethod();
       return Strings.isNullOrEmpty(method)
-          ? null : String.format("Method or class '%s' is not allowlisted.", method);
+          ? Optional.empty()
+          : Optional.of(String.format("Method or class '%s' is not allowlisted.", method));
     }
     if (e instanceof JexlException.Property) {
       String property = ((JexlException.Property) e).getProperty();
       return Strings.isNullOrEmpty(property)
-          ? null : String.format("Property '%s' is not allowlisted.", property);
+          ? Optional.empty()
+          : Optional.of(String.format("Property '%s' is not allowlisted.", property));
     }
-    return null;
+    return Optional.empty();
   }
 
   private static String formatBaseErrorMessage(JexlException e, String expression) {
