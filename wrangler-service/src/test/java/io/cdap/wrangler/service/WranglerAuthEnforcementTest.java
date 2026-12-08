@@ -21,6 +21,7 @@ import io.cdap.cdap.api.Admin;
 import io.cdap.cdap.api.NamespaceSummary;
 import io.cdap.cdap.api.ServiceDiscoverer;
 import io.cdap.cdap.api.dataset.lib.CloseableIterator;
+import io.cdap.cdap.api.macro.InvalidMacroException;
 import io.cdap.cdap.api.metrics.Metrics;
 import io.cdap.cdap.api.security.AccessException;
 import io.cdap.cdap.api.service.http.HttpServiceHandlerSpecification;
@@ -55,6 +56,7 @@ import io.cdap.wrangler.dataset.workspace.ConfigStore;
 import io.cdap.wrangler.dataset.workspace.WorkspaceDataset;
 import io.cdap.wrangler.proto.Namespace;
 import io.cdap.wrangler.proto.NamespacedId;
+import io.cdap.wrangler.proto.ServiceResponse;
 import io.cdap.wrangler.proto.StatusCodeException;
 import io.cdap.wrangler.proto.connection.Connection;
 import io.cdap.wrangler.proto.connection.ConnectionType;
@@ -67,6 +69,7 @@ import io.cdap.wrangler.service.bigquery.BigQueryHandler;
 import io.cdap.wrangler.service.common.AbstractWranglerHandler;
 import io.cdap.wrangler.service.common.WranglerAccessEnforcer;
 import io.cdap.wrangler.service.connections.ConnectionHandler;
+import io.cdap.wrangler.service.connections.ConnectionResponse;
 import io.cdap.wrangler.service.connections.ConnectionTypeConfig;
 import io.cdap.wrangler.service.database.DatabaseHandler;
 import io.cdap.wrangler.service.directive.ConnectionDiscoverer;
@@ -111,6 +114,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * Unit tests for RBAC authorization enforcement and system namespace validation across Wrangler HTTP handlers.
@@ -360,17 +364,22 @@ public class WranglerAuthEnforcementTest {
     Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "*"), StandardPermission.LIST),
                         denyEnforcer.getLastCall());
 
+    Set<StandardPermission> getAndUse = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
+
+    denyEnforcer.clear();
     assertEndpointForbidden(status -> handler.get(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
-                        denyEnforcer.getLastCall());
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), getAndUse)),
+                        denyEnforcer.getCalls());
 
+    denyEnforcer.clear();
     assertEndpointForbidden(status -> handler.properties(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
-                        denyEnforcer.getLastCall());
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), getAndUse)),
+                        denyEnforcer.getCalls());
 
+    denyEnforcer.clear();
     assertEndpointForbidden(status -> handler.clone(request, createMockResponder(status), TEST_NS, "c1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.GET),
-                        denyEnforcer.getLastCall());
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), getAndUse)),
+                        denyEnforcer.getCalls());
 
     assertEndpointForbidden(status -> handler.update(request, createMockResponder(status), TEST_NS, "c1"));
     Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "c1"), StandardPermission.UPDATE),
@@ -444,6 +453,244 @@ public class WranglerAuthEnforcementTest {
     assertEndpointStatus(HttpURLConnection.HTTP_OK,
                          status -> allowHandler.delete(userConnReq, createMockResponder(status), TEST_NS,
                                                        "MixedCase_Missing"));
+
+    // 5. Verify list() omits connections unless caller has BOTH GET and USE (LIST-only and LIST+USE omit)
+    for (Predicate<Permission> permPred : Arrays.<Predicate<Permission>>asList(
+      permission -> permission == StandardPermission.LIST,
+      permission -> permission == StandardPermission.LIST || permission == StandardPermission.USE,
+      permission -> permission == StandardPermission.LIST || permission == StandardPermission.GET)) {
+      RecordingAccessEnforcer limitedListEnforcer = new RecordingAccessEnforcer(permPred);
+      ConnectionHandler limitedListHandler = createConnectionHandler(config, limitedListEnforcer, true);
+      AtomicInteger listStatus = new AtomicInteger();
+      AtomicReference<Object> listBody = new AtomicReference<>();
+      limitedListHandler.list(request, createMockResponder(listStatus, listBody), TEST_NS, "*");
+      Assert.assertEquals(HttpURLConnection.HTTP_OK, listStatus.get());
+      Assert.assertTrue(((ConnectionResponse<?>) listBody.get()).getValues().isEmpty());
+      Assert.assertEquals(
+        Arrays.asList(
+          new EnforceCall(new ConnectionEntityId(TEST_NS, "*"), StandardPermission.LIST),
+          new EnforceCall(new ConnectionEntityId(TEST_NS, preconfiguredId), getAndUse)),
+        limitedListEnforcer.getCalls());
+    }
+
+    // 6. Verify get/properties/clone require BOTH GET and USE in a single batch enforce call
+    ConnectionEntityId preconfiguredEntity = new ConnectionEntityId(TEST_NS, preconfiguredId);
+    RecordingAccessEnforcer getOnlyEnforcer =
+      new RecordingAccessEnforcer(permission -> permission == StandardPermission.GET);
+    ConnectionHandler getOnlyHandler = createConnectionHandler(config, getOnlyEnforcer, true);
+    assertEndpointForbidden(s -> getOnlyHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getOnlyEnforcer.getCalls());
+    getOnlyEnforcer.clear();
+    assertEndpointForbidden(s -> getOnlyHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getOnlyEnforcer.getCalls());
+    getOnlyEnforcer.clear();
+    assertEndpointForbidden(s -> getOnlyHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getOnlyEnforcer.getCalls());
+
+    RecordingAccessEnforcer useOnlyEnforcer =
+      new RecordingAccessEnforcer(permission -> permission == StandardPermission.USE);
+    ConnectionHandler useOnlyHandler = createConnectionHandler(config, useOnlyEnforcer, true);
+    assertEndpointForbidden(s -> useOnlyHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        useOnlyEnforcer.getCalls());
+    assertEndpointForbidden(s -> useOnlyHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    assertEndpointForbidden(s -> useOnlyHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
+
+    RecordingAccessEnforcer getAndUseEnforcer = new RecordingAccessEnforcer(
+      permission -> permission == StandardPermission.GET || permission == StandardPermission.USE);
+    ConnectionHandler getAndUseHandler = createConnectionHandler(config, getAndUseEnforcer, true);
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.get(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getAndUseEnforcer.getCalls());
+    getAndUseEnforcer.clear();
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.properties(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getAndUseEnforcer.getCalls());
+    getAndUseEnforcer.clear();
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> getAndUseHandler.clone(request, createMockResponder(s), TEST_NS, preconfiguredId));
+    Assert.assertEquals(Collections.singletonList(new EnforceCall(preconfiguredEntity, getAndUse)),
+                        getAndUseEnforcer.getCalls());
+  }
+
+  @Test
+  public void testConnectionHandlerListFilteringUpdatePropRedactionAndFailClosed() throws Exception {
+    String listNs = "list_filter_ns";
+    Set<StandardPermission> getAndUse = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
+    Connection deniedDefault = new Connection(
+      new NamespacedId(new Namespace(listNs, 1L), "denied_default"),
+      ConnectionType.GCS, "Denied Default", "", 0L, 0L,
+      Collections.singletonMap("secret", "denied-val"), false);
+    Connection allowedConn = new Connection(
+      new NamespacedId(new Namespace(listNs, 1L), "allowed_conn"),
+      ConnectionType.GCS, "Allowed Conn", "", 0L, 0L,
+      Collections.singletonMap("bucket", "allowed-val"), false);
+    ConnectionTypeConfig listConfig = new ConnectionTypeConfig(
+      Collections.emptySet(), Arrays.asList(deniedDefault, allowedConn), "denied_default");
+
+    // 1. Mixed allowed/denied GET+USE: only allowed_conn is returned and unauthorized default is omitted
+    RecordingAccessEnforcer partialEnforcer = new RecordingAccessEnforcer(false) {
+      @Override
+      public void enforce(EntityId entity, Set<? extends Permission> permissions) throws AccessException {
+        super.enforce(entity, permissions);
+        if (new ConnectionEntityId(listNs, "denied_default").equals(entity)
+            && permissions.contains(StandardPermission.USE)) {
+          throw new UnauthorizedException("Denied USE on denied_default");
+        }
+      }
+    };
+    ConnectionHandler partialHandler = createConnectionHandler(listConfig, partialEnforcer, true);
+    HttpServiceRequest request = createMockRequest("{}");
+
+    AtomicInteger status = new AtomicInteger();
+    AtomicReference<Object> body = new AtomicReference<>();
+    partialHandler.list(request, createMockResponder(status, body), listNs, "*");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, status.get());
+    @SuppressWarnings("unchecked")
+    List<Connection> values = new ArrayList<>(((ConnectionResponse<Connection>) body.get()).getValues());
+    Assert.assertEquals(1, values.size());
+    Assert.assertEquals("allowed_conn", values.get(0).getId());
+    Assert.assertNull(GSON.toJsonTree(body.get()).getAsJsonObject().get("default"));
+
+    // 2. Create a user connection and verify updateProp redacts properties without BOTH GET and USE
+    ConnectionHandler allowAllHandler = createConnectionHandler(listConfig, new RecordingAccessEnforcer(false), true);
+    HttpServiceRequest userConnReq = createMockRequest(
+      "{\"name\":\"User Secret\",\"type\":\"GCS\",\"properties\":{\"secret\":\"user-secret-val\"}}");
+    assertEndpointStatus(HttpURLConnection.HTTP_OK,
+                         s -> allowAllHandler.create(userConnReq, createMockResponder(s), listNs));
+
+    // UPDATE-only (no GET, no USE) redacts returned properties
+    RecordingAccessEnforcer updateOnlyEnforcer =
+      new RecordingAccessEnforcer(permission -> permission == StandardPermission.UPDATE);
+    ConnectionHandler updateOnlyHandler = createConnectionHandler(listConfig, updateOnlyEnforcer, true);
+    AtomicInteger updatePropStatus = new AtomicInteger();
+    AtomicReference<Object> updatePropBody = new AtomicReference<>();
+    updateOnlyHandler.updateProp(request, createMockResponder(updatePropStatus, updatePropBody),
+                                 listNs, "user_secret", "k", "v");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, updatePropStatus.get());
+    Assert.assertEquals(Collections.singletonList(Collections.emptyMap()),
+                        ((ServiceResponse<?>) updatePropBody.get()).getValues());
+    Assert.assertEquals(
+      Arrays.asList(
+        new EnforceCall(new ConnectionEntityId(listNs, "user_secret"), StandardPermission.UPDATE),
+        new EnforceCall(new ConnectionEntityId(listNs, "user_secret"), getAndUse)),
+      updateOnlyEnforcer.getCalls());
+
+    // UPDATE + USE (no GET) also redacts returned properties
+    RecordingAccessEnforcer updateUseNoGetEnforcer = new RecordingAccessEnforcer(
+      permission -> permission == StandardPermission.UPDATE || permission == StandardPermission.USE);
+    ConnectionHandler updateUseNoGetHandler = createConnectionHandler(listConfig, updateUseNoGetEnforcer, true);
+    AtomicInteger updateUseStatus = new AtomicInteger();
+    AtomicReference<Object> updateUseBody = new AtomicReference<>();
+    updateUseNoGetHandler.updateProp(request, createMockResponder(updateUseStatus, updateUseBody),
+                                     listNs, "user_secret", "k", "v");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, updateUseStatus.get());
+    Assert.assertEquals(Collections.singletonList(Collections.emptyMap()),
+                        ((ServiceResponse<?>) updateUseBody.get()).getValues());
+
+    // 3. Contrast: with GET+USE allowed on all connections, all connections, default, and updateProp properties return
+    AtomicInteger allowStatus = new AtomicInteger();
+    AtomicReference<Object> allowBody = new AtomicReference<>();
+    allowAllHandler.list(request, createMockResponder(allowStatus, allowBody), listNs, "*");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, allowStatus.get());
+    Assert.assertEquals(3, ((ConnectionResponse<?>) allowBody.get()).getValues().size());
+    Assert.assertEquals("denied_default",
+                        GSON.toJsonTree(allowBody.get()).getAsJsonObject().get("default").getAsString());
+
+    AtomicInteger allowUpdateStatus = new AtomicInteger();
+    AtomicReference<Object> allowUpdateBody = new AtomicReference<>();
+    allowAllHandler.updateProp(request, createMockResponder(allowUpdateStatus, allowUpdateBody),
+                               listNs, "user_secret", "k2", "v2");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, allowUpdateStatus.get());
+    @SuppressWarnings("unchecked")
+    Map<String, String> returnedProps =
+      (Map<String, String>) ((ServiceResponse<?>) allowUpdateBody.get()).getValues().iterator().next();
+    Assert.assertEquals("user-secret-val", returnedProps.get("secret"));
+    Assert.assertEquals("v", returnedProps.get("k"));
+    Assert.assertEquals("v2", returnedProps.get("k2"));
+
+    // 4. Non-UnauthorizedException AccessException on GET+USE fails closed with 500 before persisting changes
+    RecordingAccessEnforcer failingUseEnforcer = new RecordingAccessEnforcer(false) {
+      @Override
+      public void enforce(EntityId entity, Set<? extends Permission> permissions) throws AccessException {
+        super.enforce(entity, permissions);
+        if (permissions.contains(StandardPermission.USE)) {
+          throw new AccessException("auth backend unavailable");
+        }
+      }
+    };
+    ConnectionHandler failingUseHandler = createConnectionHandler(listConfig, failingUseEnforcer, true);
+    assertEndpointStatus(HttpURLConnection.HTTP_INTERNAL_ERROR,
+                         s -> failingUseHandler.list(request, createMockResponder(s), listNs, "*"));
+
+    AtomicInteger failUpdateStatus = new AtomicInteger();
+    AtomicReference<Object> failUpdateBody = new AtomicReference<>();
+    failingUseHandler.updateProp(request, createMockResponder(failUpdateStatus, failUpdateBody),
+                                 listNs, "user_secret", "k3", "v3");
+    Assert.assertEquals(HttpURLConnection.HTTP_INTERNAL_ERROR, failUpdateStatus.get());
+    Assert.assertFalse(GSON.toJson(failUpdateBody.get()).contains("user-secret-val"));
+
+    // Verify k3 -> v3 was never persisted to the store (pre-transaction authorization ordering)
+    AtomicInteger readBackStatus = new AtomicInteger();
+    AtomicReference<Object> readBackBody = new AtomicReference<>();
+    allowAllHandler.properties(request, createMockResponder(readBackStatus, readBackBody), listNs, "user_secret");
+    Assert.assertEquals(HttpURLConnection.HTTP_OK, readBackStatus.get());
+    @SuppressWarnings("unchecked")
+    Map<String, String> persistedProps = (Map<String, String>) readBackBody.get();
+    Assert.assertNull("Property k3 must not be persisted when authorization check fails", persistedProps.get("k3"));
+    Assert.assertEquals("user-secret-val", persistedProps.get("secret"));
+    Assert.assertEquals("v", persistedProps.get("k"));
+    Assert.assertEquals("v2", persistedProps.get("k2"));
+  }
+
+  @Test
+  public void testAbstractWranglerHandlerInvalidMacroSanitization() throws Exception {
+    TestWranglerHandler handler = new TestWranglerHandler();
+    handler.initialize(createMockContext(new RecordingAccessEnforcer(false), true));
+    HttpServiceRequest request = createMockRequest("{}");
+    InvalidMacroException macroEx =
+      new InvalidMacroException("leaked-secret-value", new RuntimeException("leaked-cause-secret"));
+
+    // Overload 1: respond(request, responder, callable)
+    AtomicInteger s1 = new AtomicInteger();
+    AtomicReference<Object> b1 = new AtomicReference<>();
+    handler.callRespondNoNamespace(request, createMockResponder(s1, b1), () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s1.get());
+    String json1 = GSON.toJson(b1.get());
+    Assert.assertTrue(json1.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json1.contains("leaked-secret-value"));
+    Assert.assertFalse(json1.contains("leaked-cause-secret"));
+
+    // Overload 2: respond(responder, namespace, NamespacedResponderRunnable) (v2)
+    AtomicInteger s2 = new AtomicInteger();
+    AtomicReference<Object> b2 = new AtomicReference<>();
+    handler.callRespondConsumer(createMockResponder(s2, b2), TEST_NS, () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s2.get());
+    String json2 = GSON.toJson(b2.get());
+    Assert.assertTrue(json2.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json2.contains("leaked-secret-value"));
+    Assert.assertFalse(json2.contains("leaked-cause-secret"));
+
+    // Overload 3: respond(request, responder, namespace, NamespacedResponder) (delegates to overload 1)
+    AtomicInteger s3 = new AtomicInteger();
+    AtomicReference<Object> b3 = new AtomicReference<>();
+    handler.callRespondFunction(request, createMockResponder(s3, b3), TEST_NS, () -> {
+      throw macroEx;
+    });
+    Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, s3.get());
+    String json3 = GSON.toJson(b3.get());
+    Assert.assertTrue(json3.contains("Failed to evaluate macro."));
+    Assert.assertFalse(json3.contains("leaked-secret-value"));
+    Assert.assertFalse(json3.contains("leaked-cause-secret"));
   }
 
   @Test
@@ -1413,15 +1660,26 @@ public class WranglerAuthEnforcementTest {
   private static final class EnforceCall {
     private final EntityId entityId;
     private final Permission permission;
+    private final Set<Permission> permissions;
     // Set only for enforceOnParent calls, where entityId is the parent.
     private final EntityType childType;
 
     private EnforceCall(EntityId entityId, Permission permission) {
-      this(entityId, permission, null);
+      this(entityId, Collections.singleton(permission), permission, null);
+    }
+
+    private EnforceCall(EntityId entityId, Set<? extends Permission> permissions) {
+      this(entityId, Collections.unmodifiableSet(new java.util.LinkedHashSet<>(permissions)),
+           permissions.size() == 1 ? permissions.iterator().next() : null, null);
     }
 
     private EnforceCall(EntityId entityId, Permission permission, EntityType childType) {
+      this(entityId, Collections.singleton(permission), permission, childType);
+    }
+
+    private EnforceCall(EntityId entityId, Set<Permission> permissions, Permission permission, EntityType childType) {
       this.entityId = entityId;
+      this.permissions = permissions;
       this.permission = permission;
       this.childType = childType;
     }
@@ -1435,41 +1693,48 @@ public class WranglerAuthEnforcementTest {
         return false;
       }
       EnforceCall that = (EnforceCall) o;
-      return entityId.equals(that.entityId) && permission.equals(that.permission)
+      return entityId.equals(that.entityId) && permissions.equals(that.permissions)
         && Objects.equals(childType, that.childType);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(entityId, permission, childType);
+      return Objects.hash(entityId, permissions, childType);
     }
 
     @Override
     public String toString() {
-      return entityId + ":" + permission + (childType == null ? "" : " on children of type " + childType);
+      return entityId + ":" + permissions + (childType == null ? "" : " on children of type " + childType);
     }
   }
 
   private static class RecordingAccessEnforcer implements ContextAccessEnforcer {
-    private final boolean denyAll;
+    private final Predicate<Permission> isAllowed;
     private final List<EnforceCall> calls = new ArrayList<>();
 
     private RecordingAccessEnforcer(boolean denyAll) {
-      this.denyAll = denyAll;
+      this(permission -> !denyAll);
+    }
+
+    private RecordingAccessEnforcer(Predicate<Permission> isAllowed) {
+      this.isAllowed = isAllowed;
     }
 
     @Override
     public void enforce(EntityId entity, Permission permission) throws AccessException {
       calls.add(new EnforceCall(entity, permission));
-      if (denyAll) {
+      if (!isAllowed.test(permission)) {
         throw new UnauthorizedException("Access denied for " + entity + " with " + permission);
       }
     }
 
     @Override
     public void enforce(EntityId entity, Set<? extends Permission> permissions) throws AccessException {
+      calls.add(new EnforceCall(entity, permissions));
       for (Permission permission : permissions) {
-        enforce(entity, permission);
+        if (!isAllowed.test(permission)) {
+          throw new UnauthorizedException("Access denied for " + entity + " with " + permission);
+        }
       }
     }
 
@@ -1477,7 +1742,7 @@ public class WranglerAuthEnforcementTest {
     public void enforceOnParent(EntityType entityType, EntityId parentId, Permission permission)
       throws AccessException {
       calls.add(new EnforceCall(parentId, permission, entityType));
-      if (denyAll) {
+      if (!isAllowed.test(permission)) {
         throw new UnauthorizedException("Access denied on parent " + parentId + " with " + permission);
       }
     }
