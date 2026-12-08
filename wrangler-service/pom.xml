@@ -29,7 +29,7 @@
     <app.main.class>io.cdap.wrangler.DataPrep</app.main.class>
     <tika.version>1.14</tika.version>
     <hadoop.version>2.10.2</hadoop.version>
-    <logback.version>1.2.13</logback.version>
+    <logback.version>1.6.8</logback.version>
     <!-- protobuf runtime of libraries-bom ${google.cloud.libraries-bom.version}; its generated code needs 4.x. -->
     <protobuf4.version>4.33.6</protobuf4.version>
   </properties>
