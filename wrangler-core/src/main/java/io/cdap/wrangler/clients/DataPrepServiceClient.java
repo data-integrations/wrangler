@@ -45,7 +45,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
-import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -143,9 +142,12 @@ public class DataPrepServiceClient {
   }
 
   private HttpURLConnection createConnection(StageContext context) throws IOException {
-    HttpURLConnection connection = Objects.requireNonNull(
-        context.openConnection(SYSTEM_NAMESPACE, APPLICATION_NAME, SERVICE_NAME, CONFIG_ENDPOINT),
-        "Failed to establish connection to DataPrep service: openConnection returned null.");
+    HttpURLConnection connection =
+        context.openConnection(SYSTEM_NAMESPACE, APPLICATION_NAME, SERVICE_NAME, CONFIG_ENDPOINT);
+    if (connection == null) {
+      throw new IOException(
+          "Failed to establish connection to DataPrep service: openConnection returned null.");
+    }
     connection.setRequestMethod("GET");
     int connectTimeout = tryParseTimeout(context, CONNECT_TIMEOUT_PROP, DEFAULT_CONNECT_TIMEOUT_MS);
     int readTimeout = tryParseTimeout(context, READ_TIMEOUT_PROP, DEFAULT_READ_TIMEOUT_MS);
@@ -163,6 +165,14 @@ public class DataPrepServiceClient {
       if (es != null) {
         errorMessage = IOUtils.toString(es, StandardCharsets.UTF_8);
       }
+    }
+    // Throw IOException so DIRECTIVE_CONFIG_RETRYER retries transient HTTP errors.
+    if (responseCode == HttpURLConnection.HTTP_UNAVAILABLE
+        || responseCode == HttpURLConnection.HTTP_BAD_GATEWAY
+        || responseCode == HttpURLConnection.HTTP_GATEWAY_TIMEOUT
+        || responseCode == HttpURLConnection.HTTP_CLIENT_TIMEOUT
+        || responseCode == 429) {
+      throw new IOException(String.format("DataPrep service returned HTTP %d: %s", responseCode, errorMessage));
     }
     throw new RestClientException(responseCode, errorMessage);
   }

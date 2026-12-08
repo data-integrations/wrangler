@@ -151,7 +151,11 @@ public final class RequestExtractor {
   public <T> T getContent(String charset, Class<T> type) {
     String data = getContent(charset);
     if (data != null) {
-      return GSON.fromJson(data, type);
+      try {
+        return GSON.fromJson(data, type);
+      } catch (JsonParseException | IllegalStateException e) {
+        throw new BadRequestException(e.getMessage(), e);
+      }
     }
     return null;
   }
