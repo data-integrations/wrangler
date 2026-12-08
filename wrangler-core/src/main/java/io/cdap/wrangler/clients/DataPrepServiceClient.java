@@ -26,6 +26,7 @@ import com.github.rholder.retry.WaitStrategies;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableSet;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
@@ -45,7 +46,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
-import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -75,6 +76,12 @@ public class DataPrepServiceClient {
   // http.client.read.timeout.ms
   private static final int DEFAULT_CONNECT_TIMEOUT_MS = (int) TimeUnit.SECONDS.toMillis(15);
   private static final int DEFAULT_READ_TIMEOUT_MS = (int) TimeUnit.SECONDS.toMillis(60);
+  private static final Set<Integer> TRANSIENT_RESPONSE_CODES = ImmutableSet.of(
+      HttpURLConnection.HTTP_UNAVAILABLE,
+      HttpURLConnection.HTTP_BAD_GATEWAY,
+      HttpURLConnection.HTTP_GATEWAY_TIMEOUT,
+      HttpURLConnection.HTTP_CLIENT_TIMEOUT,
+      429);
 
   private static final Retryer<DirectiveConfig> DIRECTIVE_CONFIG_RETRYER = RetryerBuilder.<DirectiveConfig>newBuilder()
       .retryIfExceptionOfType(IOException.class)
@@ -143,9 +150,12 @@ public class DataPrepServiceClient {
   }
 
   private HttpURLConnection createConnection(StageContext context) throws IOException {
-    HttpURLConnection connection = Objects.requireNonNull(
-        context.openConnection(SYSTEM_NAMESPACE, APPLICATION_NAME, SERVICE_NAME, CONFIG_ENDPOINT),
-        "Failed to establish connection to DataPrep service: openConnection returned null.");
+    HttpURLConnection connection =
+        context.openConnection(SYSTEM_NAMESPACE, APPLICATION_NAME, SERVICE_NAME, CONFIG_ENDPOINT);
+    if (connection == null) {
+      throw new IOException(
+          "Failed to establish connection to DataPrep service: openConnection returned null.");
+    }
     connection.setRequestMethod("GET");
     int connectTimeout = tryParseTimeout(context, CONNECT_TIMEOUT_PROP, DEFAULT_CONNECT_TIMEOUT_MS);
     int readTimeout = tryParseTimeout(context, READ_TIMEOUT_PROP, DEFAULT_READ_TIMEOUT_MS);
@@ -163,6 +173,10 @@ public class DataPrepServiceClient {
       if (es != null) {
         errorMessage = IOUtils.toString(es, StandardCharsets.UTF_8);
       }
+    }
+    // Throw IOException so DIRECTIVE_CONFIG_RETRYER retries transient HTTP errors.
+    if (TRANSIENT_RESPONSE_CODES.contains(responseCode)) {
+      throw new IOException(String.format("DataPrep service returned HTTP %d: %s", responseCode, errorMessage));
     }
     throw new RestClientException(responseCode, errorMessage);
   }
