@@ -101,7 +101,12 @@ public class DataPrepServiceClientTest {
 
   @Test
   public void testRetryOnTransientHttpStatusSucceeds() throws Exception {
-    for (int status : new int[]{HttpURLConnection.HTTP_UNAVAILABLE, HttpURLConnection.HTTP_CLIENT_TIMEOUT}) {
+    for (int status : new int[]{
+        HttpURLConnection.HTTP_UNAVAILABLE,
+        HttpURLConnection.HTTP_BAD_GATEWAY,
+        HttpURLConnection.HTTP_GATEWAY_TIMEOUT,
+        HttpURLConnection.HTTP_CLIENT_TIMEOUT,
+        429}) {
       HttpURLConnection failConnection =
           createMockConnection(status, "Transient HTTP error " + status);
       HttpURLConnection okConnection = createMockConnection(HttpURLConnection.HTTP_OK, DEFAULT_RESPONSE);

@@ -153,7 +153,7 @@ public final class RequestExtractor {
     if (data != null) {
       try {
         return GSON.fromJson(data, type);
-      } catch (JsonParseException | IllegalStateException e) {
+      } catch (JsonParseException e) {
         throw new BadRequestException(e.getMessage(), e);
       }
     }
