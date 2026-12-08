@@ -16,6 +16,9 @@
 
 package io.cdap.wrangler.expression;
 
+import io.cdap.wrangler.api.DirectiveConfig;
+import io.cdap.wrangler.api.JexlConfiguration;
+import io.cdap.wrangler.parser.ConfigDirectiveContext;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlInfo;
 import org.apache.commons.jexl3.parser.JexlNode;
@@ -24,6 +27,7 @@ import org.junit.Test;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -221,10 +225,52 @@ public class ELTest {
       Assert.assertTrue(e.getMessage().contains("line '0' and column '0'"));
     }
 
+    // Empty method name should omit detail without introducing extra whitespace.
+    JexlException.Method emptyMethodViolation =
+        new JexlException.Method(new JexlInfo("body.()", 1, 5), "", null);
+    try {
+      EL.checkJexlPermissionViolation(emptyMethodViolation, "body.()", true);
+      Assert.fail("Expected ELPermissionException for empty method violation");
+    } catch (ELPermissionException e) {
+      Assert.assertTrue(e.getMessage(), e.getMessage().contains("column '5'. Make sure"));
+    }
+
     // No-op when allowlist is disabled or exception is not a method/property violation.
     EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", false);
     EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);
     EL.checkJexlPermissionViolation(
         new JexlException(new JexlInfo("a ===", 1, 1), "syntax", null), "a ===", true);
+  }
+
+  @Test
+  public void testPermissionErrorReportsBlockedTarget() throws Exception {
+    DirectiveConfig emptyConfig =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, Collections.emptyList()));
+    EL.initialize(new ConfigDirectiveContext(emptyConfig, true));
+    try {
+      assertPermissionMessage("a.toUpperCase()", new ELContext().add("a", "hello"),
+          "Method or class 'toUpperCase' is not allowlisted.");
+      assertPermissionMessage("math:abs(-5)", new ELContext(),
+          "Method or class 'abs' is not allowlisted.");
+      assertPermissionMessage("new('java.lang.ProcessBuilder', 'ls')", new ELContext(),
+          "Method or class 'java.lang.ProcessBuilder' is not allowlisted.");
+      assertPermissionMessage("m['k']", new ELContext().add("m", new HashMap<>()),
+          "Property 'k' is not allowlisted.");
+      assertPermissionMessage("var lookup = { 'Closed Lost' : 0.0d }; lookup[StageName];",
+          new ELContext().add("StageName", "Closed Lost"),
+          "Property 'Closed Lost' is not allowlisted.");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  private static void assertPermissionMessage(String expr, ELContext ctx, String expectedSubstring)
+      throws ELException {
+    try {
+      EL.compile(expr).execute(ctx);
+      Assert.fail("Expected ELPermissionException for: " + expr);
+    } catch (ELPermissionException expected) {
+      Assert.assertTrue(expected.getMessage(), expected.getMessage().contains(expectedSubstring));
+    }
   }
 }

@@ -122,6 +122,10 @@ public class RecipePipelineExecutorTest {
       Assert.assertEquals(1, e.getDirectiveIndex());
       Assert.assertTrue(e.getCause() instanceof ELPermissionException);
       Assert.assertTrue(
+          e.getMessage(),
+          e.getMessage()
+              .contains("Method or class 'toUpperCase' is not allowlisted."));
+      Assert.assertTrue(
           e.getMessage()
               .contains(
                   "Make sure the JEXL transformation is valid and uses only allowlisted classes, "
