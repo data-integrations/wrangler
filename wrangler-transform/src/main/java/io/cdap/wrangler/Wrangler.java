@@ -158,6 +158,9 @@ public class Wrangler extends Transform<StructuredRecord, StructuredRecord> impl
   // Precondition application
   private Precondition condition = null;
 
+  // Cached directive context per Wrangler instance
+  private DirectiveContext directiveContext = null;
+
   // Transient Store
   private TransientStore store;
 
@@ -403,7 +406,7 @@ public class Wrangler extends Transform<StructuredRecord, StructuredRecord> impl
       if (PRECONDITION_LANGUAGE_JEXL.equalsIgnoreCase(config.getPreconditionLanguage())
         && checkPreconditionNotEmpty(false)) {
         try {
-          condition = new Precondition(config.getPreconditionJEXL());
+          condition = new Precondition(config.getPreconditionJEXL(), getDirectiveContext(context));
         } catch (Exception e) {
           String errorReason = "Failed to evaluate precondition due to an invalid JEXL expression.";
           throw WranglerErrorUtil.getProgramFailureExceptionDetailsFromChain(e, errorReason, null,
@@ -618,6 +621,15 @@ public class Wrangler extends Transform<StructuredRecord, StructuredRecord> impl
     return false;
   }
 
+  private DirectiveContext getDirectiveContext(StageContext context) {
+    if (directiveContext == null) {
+      DirectiveConfig directiveConfig = getSystemDirectiveConfigFromRuntimeArgs(context);
+      boolean jexlAllowlistEnabled = context != null && Feature.WRANGLER_JEXL_ALLOWLIST.isEnabled(context);
+      directiveContext = new ConfigDirectiveContext(directiveConfig, jexlAllowlistEnabled);
+    }
+    return directiveContext;
+  }
+
   /**
    * Creates a {@link CompositeDirectiveRegistry} and initializes the {@link RecipeParser}
    * with {@link ConfigDirectiveContext} so that directive config is enforced.
@@ -643,13 +655,9 @@ public class Wrangler extends Transform<StructuredRecord, StructuredRecord> impl
       directives = String.format("#pragma load-directives %s;%s", config.getUDDs(), config.getDirectives());
     }
 
-    DirectiveConfig directiveConfig = getSystemDirectiveConfigFromRuntimeArgs(context);
-    boolean jexlAllowlistEnabled = context != null && Feature.WRANGLER_JEXL_ALLOWLIST.isEnabled(context);
-    DirectiveContext directiveContext = new ConfigDirectiveContext(directiveConfig, jexlAllowlistEnabled);
-
     try {
       return new GrammarBasedParser(context.getNamespace(), new MigrateToV2(directives).migrate(),
-                                    registry, directiveContext);
+                                    registry, getDirectiveContext(context));
     } catch (Exception e) {
       String errorReason = "Unable to parse the directives.";
       throw WranglerErrorUtil.getProgramFailureExceptionDetailsFromChain(e, errorReason, null,
