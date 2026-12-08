@@ -46,6 +46,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -187,7 +188,7 @@ public final class EL {
    * @return an {@link ELException} describing the evaluation error
    * @throws ELPermissionException if the exception is caused by a JEXL sandbox permission violation
    */
-  private static ELException handleJexlException(
+  static ELException handleJexlException(
       JexlException e, String expression, boolean allowlistEnabled) {
     JexlInfo info = e.getInfo();
     Object detail = (info == null || info.getDetail() == null) ? expression : info.getDetail();
@@ -198,16 +199,37 @@ public final class EL {
         detail, line, column);
 
     if (isJexlPermissionViolation(e, allowlistEnabled)) {
+      String blockedErrorDetail = getBlockedDetail(e).map(blocked -> " " + blocked).orElse("");
       throw new ELPermissionException(
           String.format(
-              "%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
+              "%s%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                   + "methods, and properties.",
-              baseErrorMessage),
+              baseErrorMessage,
+              blockedErrorDetail),
           e);
     }
 
     return new ELException(
         String.format("%s Make sure the JEXL transformation is valid.", baseErrorMessage), e);
+  }
+
+  private static Optional<String> getBlockedDetail(JexlException e) {
+    if (e.getCause() != null) {
+      return Optional.empty();
+    }
+    if (e instanceof JexlException.Method) {
+      String method = ((JexlException.Method) e).getMethod();
+      return Strings.isNullOrEmpty(method)
+          ? Optional.empty()
+          : Optional.of(String.format("Method or class '%s' is not allowlisted.", method));
+    }
+    if (e instanceof JexlException.Property) {
+      String property = ((JexlException.Property) e).getProperty();
+      return Strings.isNullOrEmpty(property)
+          ? Optional.empty()
+          : Optional.of(String.format("Property '%s' is not allowlisted.", property));
+    }
+    return Optional.empty();
   }
 
   private static boolean isJexlPermissionViolation(JexlException e, boolean allowlistEnabled) {

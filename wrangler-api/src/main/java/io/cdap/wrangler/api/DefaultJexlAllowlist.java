@@ -42,7 +42,7 @@ public final class DefaultJexlAllowlist {
       "java.time.Duration", "java.time.format.DateTimeFormatter",
 
       // Utilities
-      "java.util.Arrays", "java.util.Collections", "java.util.UUID", "java.util.Base64",
+      "java.util.Arrays", "java.util.Collections", "java.util.UUID",
 
       // Commonly used default registered functions in EL
       "io.cdap.functions.Global", "io.cdap.functions.DateAndTime", "io.cdap.functions.Dates",
