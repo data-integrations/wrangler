@@ -84,15 +84,44 @@ public class DataPrepServiceClientTest {
   }
 
   @Test
-  public void testNullOpenConnectionThrowsException() throws Exception {
+  public void testRetryOnNullOpenConnectionSucceeds() throws Exception {
+    HttpURLConnection okConnection = createMockConnection(HttpURLConnection.HTTP_OK, DEFAULT_RESPONSE);
     StageContext context = createMockStageContext(Collections.emptyMap(), null);
-    try {
-      client.fetchDirectiveConfig(context);
-      Assert.fail("Expected exception when openConnection returns null");
-    } catch (RuntimeException e) {
-      Throwable rootCause = Throwables.getRootCause(e);
-      Assert.assertTrue(rootCause instanceof NullPointerException);
-      Assert.assertTrue(rootCause.getMessage().contains("openConnection returned null"));
+    Mockito.when(context.openConnection("system", "dataprep", "service", "config"))
+        .thenReturn(null)
+        .thenReturn(okConnection);
+
+    DirectiveConfig config = client.fetchDirectiveConfig(context);
+
+    Assert.assertNotNull(config);
+    Mockito.verify(context, Mockito.times(2)).openConnection(
+        "system", "dataprep", "service", "config");
+    Mockito.verify(okConnection).disconnect();
+  }
+
+  @Test
+  public void testRetryOnTransientHttpStatusSucceeds() throws Exception {
+    for (int status : new int[]{
+        HttpURLConnection.HTTP_UNAVAILABLE,
+        HttpURLConnection.HTTP_BAD_GATEWAY,
+        HttpURLConnection.HTTP_GATEWAY_TIMEOUT,
+        HttpURLConnection.HTTP_CLIENT_TIMEOUT,
+        429}) {
+      HttpURLConnection failConnection =
+          createMockConnection(status, "Transient HTTP error " + status);
+      HttpURLConnection okConnection = createMockConnection(HttpURLConnection.HTTP_OK, DEFAULT_RESPONSE);
+      StageContext context = createMockStageContext(Collections.emptyMap(), failConnection);
+      Mockito.when(context.openConnection("system", "dataprep", "service", "config"))
+          .thenReturn(failConnection)
+          .thenReturn(okConnection);
+
+      DirectiveConfig config = client.fetchDirectiveConfig(context);
+
+      Assert.assertNotNull(config);
+      Mockito.verify(context, Mockito.times(2)).openConnection(
+          "system", "dataprep", "service", "config");
+      Mockito.verify(failConnection).disconnect();
+      Mockito.verify(okConnection).disconnect();
     }
   }
 
