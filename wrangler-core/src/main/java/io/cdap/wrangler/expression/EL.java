@@ -208,13 +208,33 @@ public final class EL {
   public static void checkJexlPermissionViolation(
       JexlException e, String expression, boolean allowlistEnabled) {
     if (isJexlPermissionViolation(e, allowlistEnabled)) {
+      String blockedErrorDetail = getBlockedDetail(e);
       throw new ELPermissionException(
           String.format(
-              "%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
+              "%s%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                   + "methods, and properties.",
-              formatBaseErrorMessage(e, expression)),
+              formatBaseErrorMessage(e, expression),
+              blockedErrorDetail != null ? " " + blockedErrorDetail : ""),
           e);
     }
+  }
+
+  @Nullable
+  private static String getBlockedDetail(JexlException e) {
+    if (e.getCause() != null) {
+      return null;
+    }
+    if (e instanceof JexlException.Method) {
+      String method = ((JexlException.Method) e).getMethod();
+      return Strings.isNullOrEmpty(method)
+          ? null : String.format("Method or class '%s' is not allowlisted.", method);
+    }
+    if (e instanceof JexlException.Property) {
+      String property = ((JexlException.Property) e).getProperty();
+      return Strings.isNullOrEmpty(property)
+          ? null : String.format("Property '%s' is not allowlisted.", property);
+    }
+    return null;
   }
 
   private static String formatBaseErrorMessage(JexlException e, String expression) {
