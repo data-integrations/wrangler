@@ -71,6 +71,7 @@ import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -263,7 +264,9 @@ public class S3Handler extends AbstractWranglerHandler {
                             @PathParam("bucket-name") String bucketName, @QueryParam("key") String key,
                             @QueryParam("wid") String workspaceId) {
     respond(request, responder, namespace, ns -> {
-      accessEnforcer.enforceConnection(ns.getName(), connectionId, StandardPermission.USE);
+      // The specification returns the stored secret key, so require GET and USE like ConnectionHandler reads.
+      accessEnforcer.enforceConnection(ns.getName(), connectionId,
+                                       EnumSet.of(StandardPermission.GET, StandardPermission.USE));
       if (workspaceId != null) {
         accessEnforcer.enforceWorkspace(ns.getName(), workspaceId, StandardPermission.GET);
       }
