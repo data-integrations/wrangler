@@ -77,6 +77,7 @@ import java.sql.Timestamp;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -503,7 +504,8 @@ public class DatabaseHandler extends AbstractWranglerHandler {
                             @PathParam("context") String namespace, @PathParam("id") String id,
                             @PathParam("table") String table) {
     respond(request, responder, namespace, ns -> {
-      accessEnforcer.enforceConnection(ns.getName(), id, StandardPermission.USE);
+      // The specification returns the stored password, so require GET and USE like ConnectionHandler reads.
+      accessEnforcer.enforceConnection(ns.getName(), id, EnumSet.of(StandardPermission.GET, StandardPermission.USE));
       Connection conn = getConnection(new NamespacedId(ns, id));
 
       PluginSpec pluginSpec = new PluginSpec(String.format("Database - %s", table), "source",
