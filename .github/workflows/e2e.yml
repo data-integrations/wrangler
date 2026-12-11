@@ -16,10 +16,10 @@ name: Build e2e tests
 
 on:
   push:
-    branches: [ develop ]
+    branches: [ develop, release/* ]
   pull_request:
-      branches: [ develop ]
-      types: [ opened, synchronize, reopened ]
+    branches: [ develop, release/*]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 jobs:
@@ -35,7 +35,9 @@ jobs:
     if: >
       github.event_name == 'workflow_dispatch'
       || github.event_name == 'push'
-      || github.event_name == 'pull_request'
+      || (contains(github.event.pull_request.labels.*.name, 'build')
+          && (github.event.action != 'labeled' || github.event.label.name == 'build')
+          )
     strategy:
       matrix:
         module: [wrangler-transform]
@@ -48,6 +50,14 @@ jobs:
           path: plugin
           submodules: 'recursive'
           ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Set up JDK 11
+        if: github.ref_name != 'release/4.10' && github.base_ref != 'release/4.10'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+          overwrite-settings: false
 
       - uses: dorny/paths-filter@b2feaf19c27470162a626bd6fa8438ae5b263721
         if: github.event_name != 'workflow_dispatch' && github.event_name != 'push'

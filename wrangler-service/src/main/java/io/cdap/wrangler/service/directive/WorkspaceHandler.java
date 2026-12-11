@@ -41,7 +41,7 @@ import io.cdap.cdap.etl.proto.connection.ConnectorDetail;
 import io.cdap.cdap.etl.proto.connection.SampleResponse;
 import io.cdap.cdap.features.Feature;
 import io.cdap.cdap.internal.io.SchemaTypeAdapter;
-import io.cdap.cdap.proto.id.NamespaceId;
+import io.cdap.cdap.proto.security.StandardPermission;
 import io.cdap.wrangler.PropertyIds;
 import io.cdap.wrangler.RequestExtractor;
 import io.cdap.wrangler.api.DirectiveConfig;
@@ -52,6 +52,7 @@ import io.cdap.wrangler.api.RecipeException;
 import io.cdap.wrangler.api.RemoteDirectiveResponse;
 import io.cdap.wrangler.api.Row;
 import io.cdap.wrangler.api.TransientVariableScope;
+import io.cdap.wrangler.api.parser.DirectiveName;
 import io.cdap.wrangler.parser.ConfigDirectiveContext;
 import io.cdap.wrangler.parser.DirectiveClass;
 import io.cdap.wrangler.parser.GrammarWalker;
@@ -85,7 +86,10 @@ import io.cdap.wrangler.utils.RowHelper;
 import io.cdap.wrangler.utils.SchemaConverter;
 import io.cdap.wrangler.utils.StructuredToRowTransformer;
 import org.apache.commons.lang3.StringEscapeUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -140,10 +144,8 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
   public void createWorkspace(HttpServiceRequest request, HttpServiceResponder responder,
                               @PathParam("context") String namespace) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Creating workspace in system namespace is currently not supported");
-      }
-
+      WorkspaceId wsId = new WorkspaceId(ns);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.CREATE);
       WorkspaceCreationRequest creationRequest =
         GSON.fromJson(StandardCharsets.UTF_8.decode(request.getContent()).toString(), WorkspaceCreationRequest.class);
 
@@ -171,7 +173,6 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
           return new StageSpec(plugin.getSchema(), pluginSpec);
         }).collect(Collectors.toSet()), detail.getSupportedSampleTypes(), sampleRequest);
 
-      WorkspaceId wsId = new WorkspaceId(ns);
       long now = System.currentTimeMillis();
       Workspace workspace = Workspace.builder(generateWorkspaceName(wsId, creationRequest.getSampleRequest().getPath()),
                                               wsId.getWorkspaceId())
@@ -187,9 +188,7 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
   public void listWorkspaces(HttpServiceRequest request, HttpServiceResponder responder,
                              @PathParam("context") String namespace) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Listing workspaces in system namespace is currently not supported");
-      }
+      accessEnforcer.enforceWorkspace(ns.getName(), StandardPermission.LIST);
       responder.sendString(GSON.toJson(new ServiceResponse<>(wsStore.listWorkspaces(ns))));
     });
   }
@@ -201,10 +200,9 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                            @PathParam("context") String namespace,
                            @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Getting workspace in system namespace is currently not supported");
-      }
-      responder.sendString(GSON.toJson(wsStore.getWorkspace(new WorkspaceId(ns, workspaceId))));
+      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.GET);
+      responder.sendString(GSON.toJson(wsStore.getWorkspace(wsId)));
     });
   }
 
@@ -218,14 +216,11 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                               @PathParam("context") String namespace,
                               @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Updating workspace in system namespace is currently not supported");
-      }
-
+      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.UPDATE);
       WorkspaceUpdateRequest updateRequest =
         GSON.fromJson(StandardCharsets.UTF_8.decode(request.getContent()).toString(), WorkspaceUpdateRequest.class);
 
-      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
       Workspace newWorkspace = Workspace.builder(wsStore.getWorkspace(wsId))
                                  .setDirectives(updateRequest.getDirectives())
                                  .setInsights(updateRequest.getInsights())
@@ -245,11 +240,8 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                                 @PathParam("context") String namespace,
                                 @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Resampling workspace in system namespace is currently not supported");
-      }
-
       WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.UPDATE);
       Workspace currentWorkspace = wsStore.getWorkspace(wsId);
 
       String connectionName = currentWorkspace.getSampleSpec() == null ? null :
@@ -291,10 +283,9 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                               @PathParam("context") String namespace,
                               @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Deleting workspace in system namespace is currently not supported");
-      }
-      wsStore.deleteWorkspace(new WorkspaceId(ns, workspaceId));
+      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.DELETE);
+      wsStore.deleteWorkspace(wsId);
       responder.sendStatus(HttpURLConnection.HTTP_OK);
     });
   }
@@ -308,10 +299,8 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
   public void upload(HttpServiceRequest request, HttpServiceResponder responder,
                      @PathParam("context") String namespace) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Uploading data in system namespace is currently not supported");
-      }
-
+      WorkspaceId id = new WorkspaceId(ns);
+      accessEnforcer.enforceWorkspace(id.getNamespace().getName(), id.getWorkspaceId(), StandardPermission.CREATE);
       String name = request.getHeader(PropertyIds.FILE_NAME);
       if (name == null) {
         throw new BadRequestException("Name must be provided in the 'file' header");
@@ -335,7 +324,6 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
         sample.add(new Row(COLUMN_NAME, line));
       }
 
-      WorkspaceId id = new WorkspaceId(ns);
       long now = System.currentTimeMillis();
       Workspace workspace = Workspace.builder(name, id.getWorkspaceId())
                               .setCreatedTimeMillis(now).setUpdatedTimeMillis(now).build();
@@ -359,10 +347,9 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                       @PathParam("context") String namespace,
                       @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      validateNamespace(ns, "Executing directives in system namespace is currently not supported");
-
-      DirectiveExecutionResponse response = execute(ns, request, new WorkspaceId(ns, workspaceId),
-                                                    null);
+      WorkspaceId wsId =  new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.USE);
+      DirectiveExecutionResponse response = execute(ns, request, wsId, null);
       responder.sendJson(response);
     });
   }
@@ -376,6 +363,7 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
   public void getDirectives(HttpServiceRequest request, HttpServiceResponder responder,
                             @PathParam("context") String namespace) {
     respond(responder, namespace, ns -> {
+      accessEnforcer.enforceNamespace(ns.getName(), StandardPermission.GET);
       // CDAP-15397 - reload must be called before it can be safely used
       composite.reload(namespace);
       List<DirectiveUsage> directives = new ArrayList<>();
@@ -399,18 +387,22 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                             @PathParam("context") String namespace,
                             @PathParam("id") String workspaceId) {
     respond(responder, namespace, ns -> {
-      if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-        throw new BadRequestException("Getting specification in system namespace is currently not supported");
-      }
+      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.USE);
+
       // reload to retrieve the wrangler transform
       composite.reload(namespace);
-
-      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
       WorkspaceDetail detail = wsStore.getWorkspaceDetail(wsId);
       List<String> directives = new ArrayList<>(detail.getWorkspace().getDirectives());
       UserDirectivesCollector userDirectivesCollector = new UserDirectivesCollector();
-      List<Row> result = executeDirectives(ns.getName(), directives, detail, userDirectivesCollector);
-      userDirectivesCollector.addLoadDirectivesPragma(directives);
+      List<String> resolvedDirectives = new ArrayList<>();
+      List<Row> result = executeDirectives(ns.getName(), directives, detail, (command, tokenGroup) -> {
+        userDirectivesCollector.visit(command, tokenGroup);
+        String source = tokenGroup.getSourceInfo().getSource();
+        String original = ((DirectiveName) tokenGroup.get(0)).value();
+        resolvedDirectives.add(command.equals(original) ? source : command + source.substring(original.length()));
+      });
+      userDirectivesCollector.addLoadDirectivesPragma(resolvedDirectives);
 
       Schema outputSchema;
       if (schemaManagementEnabled) {
@@ -423,12 +415,14 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
 
       // check if the rows are empty before going to create a record schema, it will result in a 400 if empty fields
       // are passed to a record type schema
-      Map<String, String> properties = ImmutableMap.of("directives", String.join("\n", directives),
+      DirectiveConfig directiveConfig = getDirectiveConfig();
+      Map<String, String> properties = ImmutableMap.of("directives", String.join("\n", resolvedDirectives),
                                                        "field", "*",
                                                        "precondition", "false",
-                                                       "workspaceId", workspaceId);
+                                                       "workspaceId", workspaceId,
+                                                       "directiveConfig", GSON.toJson(directiveConfig));
 
-      Set<StageSpec> srcSpecs = getSourceSpecs(detail, directives);
+      Set<StageSpec> srcSpecs = getSourceSpecs(detail, resolvedDirectives);
 
       ArtifactSummary wrangler = composite.getLatestWranglerArtifact();
       responder.sendString(GSON.toJson(new WorkspaceSpec(
@@ -447,21 +441,15 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
                           @PathParam("id") String workspaceId,
                           @PathParam("recipe-id") String recipeIdString) {
     respond(responder, namespace, ns -> {
-      validateNamespace(ns, "Executing directives in system namespace is currently not supported");
-
+      WorkspaceId wsId = new WorkspaceId(ns, workspaceId);
+      accessEnforcer.enforceWorkspace(wsId.getNamespace().getName(), wsId.getWorkspaceId(), StandardPermission.USE);
+      accessEnforcer.enforceRecipe(ns.getName(), recipeIdString, StandardPermission.GET);
       RecipeId recipeId = RecipeId.builder(ns).setRecipeId(recipeIdString).build();
       Recipe recipe = recipeStore.getRecipeById(recipeId);
 
-      DirectiveExecutionResponse response = execute(ns, request, new WorkspaceId(ns, workspaceId),
-                                                    recipe.getDirectives());
+      DirectiveExecutionResponse response = execute(ns, request, wsId, recipe.getDirectives());
       responder.sendJson(response);
     });
-  }
-
-  private void validateNamespace(NamespaceSummary ns, String errorMessage) {
-    if (ns.getName().equalsIgnoreCase(NamespaceId.SYSTEM.getNamespace())) {
-      throw new BadRequestException(errorMessage);
-    }
   }
 
   private DirectiveExecutionResponse execute(NamespaceSummary ns, HttpServiceRequest request,
@@ -581,7 +569,7 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
    */
   private <E extends Exception> List<Row> executeLocally(String namespace, List<String> directives,
                                    WorkspaceDetail detail, GrammarWalker.Visitor<E> grammarVisitor)
-    throws DirectiveLoadException, DirectiveParseException, E, RecipeException {
+    throws DirectiveLoadException, DirectiveParseException, E, RecipeException, IOException {
 
     // load the udd
     composite.reload(namespace);
@@ -607,7 +595,9 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
     Map<String, DirectiveClass> systemDirectives = new HashMap<>();
 
     // Gather system directives and call additional visitor.
-    GrammarWalker walker = new GrammarWalker(new RecipeCompiler(), new ConfigDirectiveContext(DirectiveConfig.EMPTY));
+    DirectiveConfig config = getDirectiveConfig();
+    GrammarWalker walker = new GrammarWalker(new RecipeCompiler(),
+        new ConfigDirectiveContext(config, jexlAllowlistEnabled));
     AtomicBoolean hasDirectives = new AtomicBoolean();
     walker.walk(recipe, (command, tokenGroup) -> {
       DirectiveInfo info = SystemDirectiveRegistry.INSTANCE.get(command);
@@ -625,7 +615,8 @@ public class WorkspaceHandler extends AbstractDirectiveHandler {
 
     RemoteDirectiveRequest directiveRequest = new RemoteDirectiveRequest(recipe, systemDirectives,
                                                                          namespace, detail.getSampleAsBytes(),
-                                                                         TRANSIENT_STORE.get(INPUT_SCHEMA));
+                                                                         TRANSIENT_STORE.get(INPUT_SCHEMA),
+                                                                         config);
     RunnableTaskRequest runnableTaskRequest = RunnableTaskRequest.getBuilder(RemoteExecutionTask.class.getName())
       .withParam(GSON.toJson(directiveRequest))
       .withNamespace(namespace)

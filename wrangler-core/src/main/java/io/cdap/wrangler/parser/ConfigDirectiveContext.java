@@ -18,6 +18,10 @@ package io.cdap.wrangler.parser;
 
 import io.cdap.wrangler.api.DirectiveConfig;
 import io.cdap.wrangler.api.DirectiveContext;
+import io.cdap.wrangler.api.JexlAllowlist;
+
+import java.util.List;
+import javax.annotation.Nullable;
 
 /**
  * This class {@link ConfigDirectiveContext} manages the context for directive
@@ -26,9 +30,25 @@ import io.cdap.wrangler.api.DirectiveContext;
  */
 public class ConfigDirectiveContext implements DirectiveContext {
   private final DirectiveConfig config;
+  private final boolean isJexlAllowlistFeatureFlagEnabled;
 
-  public ConfigDirectiveContext(DirectiveConfig config) {
+  public ConfigDirectiveContext(DirectiveConfig config, boolean isJexlAllowlistFeatureFlagEnabled) {
     this.config = config;
+    this.isJexlAllowlistFeatureFlagEnabled = isJexlAllowlistFeatureFlagEnabled;
+  }
+
+  @Nullable
+  @Override
+  public List<JexlAllowlist> getJexlAllowlist() {
+    return config.getJexlConfiguration() != null
+        ? config.getJexlConfiguration().getJexlAllowlist()
+        : null;
+  }
+
+  @Override
+  public boolean isJexlAllowlistEnabled() {
+    return isJexlAllowlistFeatureFlagEnabled
+        && config.getJexlConfiguration().isJexlAllowlistEnabled();
   }
 
   /**

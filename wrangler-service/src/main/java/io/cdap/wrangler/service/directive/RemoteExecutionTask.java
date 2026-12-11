@@ -28,10 +28,16 @@ import io.cdap.wrangler.api.Arguments;
 import io.cdap.wrangler.api.CompileException;
 import io.cdap.wrangler.api.Directive;
 import io.cdap.wrangler.api.DirectiveConfig;
+import io.cdap.wrangler.api.DirectiveConfigDeserializer;
+import io.cdap.wrangler.api.DirectiveContext;
 import io.cdap.wrangler.api.DirectiveLoadException;
 import io.cdap.wrangler.api.DirectiveParseException;
 import io.cdap.wrangler.api.ErrorRecordBase;
 import io.cdap.wrangler.api.ExecutorContext;
+import io.cdap.wrangler.api.JexlAllowlist;
+import io.cdap.wrangler.api.JexlAllowlistDeserializer;
+import io.cdap.wrangler.api.JexlConfiguration;
+import io.cdap.wrangler.api.JexlConfigurationDeserializer;
 import io.cdap.wrangler.api.RecipeException;
 import io.cdap.wrangler.api.RemoteDirectiveResponse;
 import io.cdap.wrangler.api.Row;
@@ -67,6 +73,9 @@ public class RemoteExecutionTask implements RunnableTask {
 
   private static final Gson GSON = new GsonBuilder()
           .registerTypeAdapter(Schema.class, new SchemaTypeAdapter())
+          .registerTypeAdapter(DirectiveConfig.class, new DirectiveConfigDeserializer())
+          .registerTypeAdapter(JexlAllowlist.class, new JexlAllowlistDeserializer())
+          .registerTypeAdapter(JexlConfiguration.class, new JexlConfigurationDeserializer())
           .create();
 
   @Override
@@ -82,7 +91,16 @@ public class RemoteExecutionTask implements RunnableTask {
     // Collect directives.
     try (UserDirectiveRegistry userDirectiveRegistry = new UserDirectiveRegistry(systemAppContext)) {
       List<Directive> directives = new ArrayList<>();
-      GrammarWalker walker = new GrammarWalker(new RecipeCompiler(), new ConfigDirectiveContext(DirectiveConfig.EMPTY));
+      DirectiveConfig config = directiveRequest.getDirectiveConfig();
+      boolean jexlAllowlistEnabled = systemAppContext != null 
+          && Feature.WRANGLER_JEXL_ALLOWLIST.isEnabled(systemAppContext);
+      DirectiveContext directiveContext = new ConfigDirectiveContext(config, jexlAllowlistEnabled);
+
+      // Makes the JEXL allowlist configuration available to EL for the directives
+      // that are initialized below.
+      EL.initialize(directiveContext);
+
+      GrammarWalker walker = new GrammarWalker(new RecipeCompiler(), directiveContext);
       walker.walk(directiveRequest.getRecipe(), (command, tokenGroup) -> {
         DirectiveInfo info;
         DirectiveClass directiveClass = systemDirectives.get(command);
@@ -151,6 +169,8 @@ public class RemoteExecutionTask implements RunnableTask {
       }
     } catch (DirectiveParseException | ClassNotFoundException | CompileException e) {
       throw new BadRequestException(e.getMessage(), e);
+    } finally {
+      EL.reset();
     }
   }
 }

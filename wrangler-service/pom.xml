@@ -29,8 +29,49 @@
     <app.main.class>io.cdap.wrangler.DataPrep</app.main.class>
     <tika.version>1.14</tika.version>
     <hadoop.version>2.10.2</hadoop.version>
-    <google.cloud.spanner.version>1.51.0</google.cloud.spanner.version>
+    <logback.version>1.6.8</logback.version>
+    <!-- protobuf runtime of libraries-bom ${google.cloud.libraries-bom.version}; its generated code needs 4.x. -->
+    <protobuf4.version>4.33.6</protobuf4.version>
   </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <!--
+        The root pom pins protobuf 3.25.5 for the other modules. The Google Cloud clients here are
+        generated for protobuf 4.x and need its runtime; explicit entries win over the root pin.
+      -->
+      <dependency>
+        <groupId>com.google.protobuf</groupId>
+        <artifactId>protobuf-java</artifactId>
+        <version>${protobuf4.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.protobuf</groupId>
+        <artifactId>protobuf-java-util</artifactId>
+        <version>${protobuf4.version}</version>
+      </dependency>
+      <!--
+        Imported here and not in the root pom: libraries-bom also manages Guava (33.x), which would replace
+        the Guava 13 that the CDAP unit-test framework needs in the wrangler-storage tests.
+        grpc-bom must come before libraries-bom so that its io.grpc versions win (libraries-bom 26.93.0
+        ships grpc 1.83.0).
+      -->
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-bom</artifactId>
+        <version>${grpc.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.google.cloud</groupId>
+        <artifactId>libraries-bom</artifactId>
+        <version>${google.cloud.libraries-bom.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
 
   <dependencies>
     <dependency>
@@ -72,6 +113,24 @@
       <groupId>io.cdap.cdap</groupId>
       <artifactId>cdap-etl-core</artifactId>
       <version>${cdap.version}</version>
+      <exclusions>
+        <!-- CDAP provides the logging backend at runtime; do not package logback in the app jar. -->
+        <exclusion>
+          <groupId>ch.qos.logback</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <!--
+      Logback is excluded from cdap-etl-core so that it is not packaged in the app jar. Keep it as the
+      SLF4J backend for unit tests only. It must stay ahead of hadoop-mapreduce-client-core on the
+      test classpath; otherwise slf4j-reload4j binds and collides with log4j-over-slf4j.
+    -->
+    <dependency>
+      <groupId>ch.qos.logback</groupId>
+      <artifactId>logback-classic</artifactId>
+      <version>${logback.version}</version>
+      <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>io.cdap.cdap</groupId>
@@ -122,26 +181,32 @@
       <groupId>com.amazonaws</groupId>
       <artifactId>aws-java-sdk-s3</artifactId>
       <version>${aws.sdk.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>com.fasterxml.jackson.core</groupId>
+          <artifactId>jackson-databind</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-storage</artifactId>
-      <version>${google.storage.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.google.oauth-client</groupId>
+      <artifactId>google-oauth-client</artifactId>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-bigquery</artifactId>
-      <version>${google.cloud.bigquery.version}</version>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-spanner</artifactId>
-      <version>${google.cloud.spanner.version}</version>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-core</artifactId>
-      <version>${google.cloud.core.version}</version>
     </dependency>
     <dependency>
       <groupId>com.googlecode.juniversalchardet</groupId>
@@ -254,7 +319,7 @@
         <plugin>
           <groupId>org.apache.felix</groupId>
           <artifactId>maven-bundle-plugin</artifactId>
-          <version>3.3.0</version>
+          <version>5.1.9</version>
           <extensions>true</extensions>
           <configuration>
             <archive>
@@ -266,8 +331,10 @@
               <Embed-Dependency>*;inline=false;scope=compile</Embed-Dependency>
               <Embed-Transitive>true</Embed-Transitive>
               <Embed-Directory>lib</Embed-Directory>
-              <!-- So that user plugins can depend on Directive.java and other classes, for user-defined directives -->
-              <_exportcontents>io.cdap.wrangler.api.*</_exportcontents>
+              <!-- So that user plugins can depend on Directive.java, EL.java and other classes, for user-defined directives -->
+              <_exportcontents>
+                io.cdap.wrangler.api.*,io.cdap.wrangler.expression.*
+              </_exportcontents>
             </instructions>
           </configuration>
           <executions>
@@ -291,7 +358,7 @@
       <plugin>
         <groupId>org.apache.felix</groupId>
         <artifactId>maven-bundle-plugin</artifactId>
-        <version>3.3.0</version>
+        <version>5.1.9</version>
       </plugin>
     </plugins>
 
