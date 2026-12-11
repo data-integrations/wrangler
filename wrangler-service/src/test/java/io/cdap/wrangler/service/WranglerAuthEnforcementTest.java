@@ -813,7 +813,8 @@ public class WranglerAuthEnforcementTest {
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> dbHandler.specification(request, createMockResponder(status), TEST_NS, "db1", "t1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "db1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "db1"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
                         denyEnforcer.getLastCall());
 
     // KafkaHandler
@@ -851,11 +852,13 @@ public class WranglerAuthEnforcementTest {
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> adlsHandler.specification(request, createMockResponder(status), TEST_NS, "a1", "/file", "ws1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "a1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "a1"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> adlsHandler.specification(request, createMockResponder(status), TEST_NS, "a1", "/file", null));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "a1"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "a1"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
                         denyEnforcer.getLastCall());
 
     // S3Handler
@@ -880,11 +883,13 @@ public class WranglerAuthEnforcementTest {
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> s3Handler.specification(request, createMockResponder(status), TEST_NS, "s31", "b1", "k1", "ws1"));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s31"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s31"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
                         denyEnforcer.getLastCall());
     assertEndpointForbidden(
       status -> s3Handler.specification(request, createMockResponder(status), TEST_NS, "s31", "b1", "k1", null));
-    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s31"), StandardPermission.USE),
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s31"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
                         denyEnforcer.getLastCall());
 
     // Verify secondary WorkspaceEntityId checks on multi-check connector endpoints
@@ -969,6 +974,40 @@ public class WranglerAuthEnforcementTest {
   }
 
   @Test
+  public void testCredentialSpecificationEndpointsRequireGetAndUse() throws Exception {
+    // Database, S3 and ADLS specifications return stored credentials (password, secret key, client key),
+    // so they must require GET and USE together, matching ConnectionHandler get/properties/clone.
+    Set<StandardPermission> getAndUse = EnumSet.of(StandardPermission.GET, StandardPermission.USE);
+    HttpServiceRequest request = createMockRequest("{}");
+    List<Predicate<Permission>> partialGrants = Arrays.asList(
+      permission -> permission == StandardPermission.GET,
+      permission -> permission == StandardPermission.USE);
+
+    for (Predicate<Permission> grant : partialGrants) {
+      RecordingAccessEnforcer enforcer = new RecordingAccessEnforcer(grant);
+      SystemHttpServiceContext context = createMockContext(enforcer, true);
+
+      DatabaseHandler dbHandler = new DatabaseHandler();
+      dbHandler.initialize(context);
+      assertEndpointForbidden(
+        status -> dbHandler.specification(request, createMockResponder(status), TEST_NS, "db1", "t1"));
+      Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "db1"), getAndUse), enforcer.getLastCall());
+
+      S3Handler s3Handler = new S3Handler();
+      s3Handler.initialize(context);
+      assertEndpointForbidden(
+        status -> s3Handler.specification(request, createMockResponder(status), TEST_NS, "s31", "b1", "k1", null));
+      Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s31"), getAndUse), enforcer.getLastCall());
+
+      ADLSHandler adlsHandler = new ADLSHandler();
+      adlsHandler.initialize(context);
+      assertEndpointForbidden(
+        status -> adlsHandler.specification(request, createMockResponder(status), TEST_NS, "a1", "/file", null));
+      Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "a1"), getAndUse), enforcer.getLastCall());
+    }
+  }
+
+  @Test
   public void testConnectorSpecificationNullWorkspaceIdAllowPaths() throws Exception {
     RecordingAccessEnforcer allowEnforcer = new RecordingAccessEnforcer(false);
     SystemHttpServiceContext allowContext = createMockContext(allowEnforcer, true);
@@ -1002,6 +1041,9 @@ public class WranglerAuthEnforcementTest {
     assertEndpointStatus(HttpURLConnection.HTTP_OK,
                          status -> adlsHandler.specification(emptyReq, createMockResponder(status),
                                                              TEST_NS, "adls_spec", "/dir/file.csv", null));
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "adls_spec"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
+                        allowEnforcer.getLastCall());
 
     HttpServiceRequest createS3Req = createMockRequest(
       "{\"name\":\"s3_spec\",\"type\":\"S3\",\"properties\":{"
@@ -1011,6 +1053,9 @@ public class WranglerAuthEnforcementTest {
     assertEndpointStatus(HttpURLConnection.HTTP_OK,
                          status -> s3Handler.specification(emptyReq, createMockResponder(status),
                                                            TEST_NS, "s3_spec", "my-bucket", "dir/file.csv", null));
+    Assert.assertEquals(new EnforceCall(new ConnectionEntityId(TEST_NS, "s3_spec"),
+                                        EnumSet.of(StandardPermission.GET, StandardPermission.USE)),
+                        allowEnforcer.getLastCall());
   }
 
   @Test
