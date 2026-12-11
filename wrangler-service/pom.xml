@@ -32,6 +32,10 @@
     <logback.version>1.6.8</logback.version>
     <!-- protobuf runtime of libraries-bom ${google.cloud.libraries-bom.version}; its generated code needs 4.x. -->
     <protobuf4.version>4.33.6</protobuf4.version>
+    <!-- Not managed by grpc-bom or libraries-bom; matches grpc-core's transitive perfmark-api version. -->
+    <perfmark.version>0.27.0</perfmark.version>
+    <!-- Not managed by libraries-bom; matches exporter-metrics and google-cloud-spanner's transitive version. -->
+    <opentelemetry.gcp.version>0.33.0</opentelemetry.gcp.version>
   </properties>
 
   <dependencyManagement>
@@ -210,6 +214,39 @@
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-spanner</artifactId>
     </dependency>
+    <!-- Runtime-scoped gRPC / PerfMark / OpenTelemetry GCP resource dependencies of google-cloud-spanner
+         must be declared at compile scope so maven-bundle-plugin (<Embed-Dependency>scope=compile)
+         embeds them in lib/. -->
+    <dependency>
+      <groupId>io.perfmark</groupId>
+      <artifactId>perfmark-api</artifactId>
+      <version>${perfmark.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-protobuf-lite</artifactId>
+      <exclusions>
+        <!-- Exclude protobuf-javalite (3.x) so it is not bundled alongside protobuf-java 4.x in lib/. -->
+        <exclusion>
+          <groupId>com.google.protobuf</groupId>
+          <artifactId>protobuf-javalite</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-util</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.google.cloud.opentelemetry</groupId>
+      <artifactId>detector-resources-support</artifactId>
+      <version>${opentelemetry.gcp.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.google.cloud.opentelemetry</groupId>
+      <artifactId>shared-resourcemapping</artifactId>
+      <version>${opentelemetry.gcp.version}</version>
+    </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-core</artifactId>
@@ -344,8 +381,9 @@
             </instructions>
           </configuration>
           <executions>
+            <!-- Build the bundle before unit tests so tests can verify embedded lib/ entries during `mvn test`. -->
             <execution>
-              <phase>package</phase>
+              <phase>process-test-classes</phase>
               <goals>
                 <goal>bundle</goal>
               </goals>
@@ -360,6 +398,23 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>2.14.1</version>
+        <configuration>
+          <systemPropertyVariables>
+            <wrangler.service.jar>${project.build.directory}/${project.build.finalName}.jar</wrangler.service.jar>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <!-- Disabled because maven-bundle-plugin builds and attaches the main bundle jar. -->
+          <execution>
+            <id>default-jar</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.felix</groupId>
