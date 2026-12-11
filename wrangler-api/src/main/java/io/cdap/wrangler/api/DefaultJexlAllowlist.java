@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Defines the set of classes allowed in the JEXL Sandbox by default.
@@ -38,11 +39,14 @@ public final class DefaultJexlAllowlist {
       "java.lang.Math", "java.math.BigDecimal", "java.math.BigInteger",
 
       // Time
-      "java.time.ZonedDateTime", "java.time.LocalDate", "java.time.LocalDateTime", "java.time.Instant",
-      "java.time.Duration", "java.time.format.DateTimeFormatter",
+      "java.time.ZonedDateTime", "java.time.LocalDate", "java.time.LocalDateTime", "java.time.LocalTime",
+      "java.time.Instant", "java.time.Duration", "java.time.format.DateTimeFormatter",
 
       // Utilities
       "java.util.Arrays", "java.util.Collections", "java.util.UUID",
+
+      // Array and map column values, and JEXL map literals
+      "java.util.ArrayList", "java.util.HashMap", "java.util.LinkedHashMap",
 
       // Commonly used default registered functions in EL
       "io.cdap.functions.Global", "io.cdap.functions.DateAndTime", "io.cdap.functions.Dates",
@@ -52,14 +56,30 @@ public final class DefaultJexlAllowlist {
       "io.cdap.functions.DataQuality", "io.cdap.functions.DDL", "io.cdap.functions.GeoFences",
       "io.cdap.functions.Logical", "io.cdap.functions.NumberFunctions");
 
+  private static final List<JexlAllowlist> RESTRICTED_RULES = Arrays.asList(
+      // The bytes: EL namespace, limited to conversion and array helpers.
+      new JexlAllowlist("io.cdap.cdap.api.common.Bytes",
+          Arrays.asList("toString", "toBytes", "toInt", "toLong", "toShort", "toFloat", "toDouble", "toBoolean",
+              "toBigDecimal", "toUUID", "toHexString", "fromHexString", "toStringBinary", "add", "concat", "head",
+              "tail", "padHead", "padTail", "split", "hashCode", "hashBytes"),
+          Collections.emptyList()),
+      // 'this' in EL expressions: read-only access to the current row.
+      new JexlAllowlist("io.cdap.wrangler.api.Row",
+          Arrays.asList("getValue", "getColumn", "find", "length", "width"), Collections.emptyList()),
+      // 'ctx' in EL expressions: the stage environment and name.
+      new JexlAllowlist("io.cdap.wrangler.expression.ELContext$Context",
+          Collections.emptyList(), Arrays.asList("environment", "name")));
+
   private static final List<JexlAllowlist> ALLOWLIST = Collections.unmodifiableList(
-      DEFAULT_CLASSES.stream()
-          .map(className -> {
-            return new JexlAllowlist(
-                className,
-                Collections.singletonList(JexlAllowlist.INCLUDE_ALL_WILDCARD),
-                Collections.singletonList(JexlAllowlist.INCLUDE_ALL_WILDCARD));
-          })
+      Stream.concat(
+          DEFAULT_CLASSES.stream()
+              .map(className -> {
+                return new JexlAllowlist(
+                    className,
+                    Collections.singletonList(JexlAllowlist.INCLUDE_ALL_WILDCARD),
+                    Collections.singletonList(JexlAllowlist.INCLUDE_ALL_WILDCARD));
+              }),
+          RESTRICTED_RULES.stream())
           .collect(Collectors.toList()));
 
   private DefaultJexlAllowlist() {
