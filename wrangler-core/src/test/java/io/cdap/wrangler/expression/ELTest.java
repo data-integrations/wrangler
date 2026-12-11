@@ -21,6 +21,7 @@ import io.cdap.wrangler.api.JexlConfiguration;
 import io.cdap.wrangler.parser.ConfigDirectiveContext;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlInfo;
+import org.apache.commons.jexl3.parser.JexlNode;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -202,15 +203,43 @@ public class ELTest {
   }
 
   @Test
-  public void testPermissionErrorOmitsEmptyBlockedDetail() {
+  public void testCheckJexlPermissionViolation() {
+    JexlException.Method methodViolation =
+        new JexlException.Method(new JexlInfo("body.getClass()", 1, 5), "getClass", null);
+    try {
+      EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", true);
+      Assert.fail("Expected ELPermissionException for JexlException.Method");
+    } catch (ELPermissionException e) {
+      Assert.assertSame(methodViolation, e.getCause());
+      Assert.assertTrue(e.getMessage().contains("body.getClass()"));
+      Assert.assertTrue(e.getMessage().contains("line '1' and column '5'"));
+    }
+
+    JexlException.Property propertyViolation = new JexlException.Property((JexlNode) null, "secret");
+    try {
+      EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", true);
+      Assert.fail("Expected ELPermissionException for JexlException.Property");
+    } catch (ELPermissionException e) {
+      Assert.assertSame(propertyViolation, e.getCause());
+      Assert.assertTrue(e.getMessage().contains("bean.secret"));
+      Assert.assertTrue(e.getMessage().contains("line '0' and column '0'"));
+    }
+
+    // Empty method name should omit detail without introducing extra whitespace.
     JexlException.Method emptyMethodViolation =
         new JexlException.Method(new JexlInfo("body.()", 1, 5), "", null);
     try {
-      EL.handleJexlException(emptyMethodViolation, "body.()", true);
+      EL.checkJexlPermissionViolation(emptyMethodViolation, "body.()", true);
       Assert.fail("Expected ELPermissionException for empty method violation");
     } catch (ELPermissionException e) {
       Assert.assertTrue(e.getMessage(), e.getMessage().contains("column '5'. Make sure"));
     }
+
+    // No-op when allowlist is disabled or exception is not a method/property violation.
+    EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", false);
+    EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);
+    EL.checkJexlPermissionViolation(
+        new JexlException(new JexlInfo("a ===", 1, 1), "syntax", null), "a ===", true);
   }
 
   @Test
