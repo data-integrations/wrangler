@@ -16,8 +16,12 @@
 
 package io.cdap.wrangler.expression;
 
+import io.cdap.cdap.api.common.Bytes;
+import io.cdap.wrangler.api.DefaultJexlAllowlist;
 import io.cdap.wrangler.api.DirectiveConfig;
+import io.cdap.wrangler.api.JexlAllowlist;
 import io.cdap.wrangler.api.JexlConfiguration;
+import io.cdap.wrangler.api.Row;
 import io.cdap.wrangler.parser.ConfigDirectiveContext;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlInfo;
@@ -26,11 +30,15 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Tests {@link EL}
@@ -240,6 +248,67 @@ public class ELTest {
     EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);
     EL.checkJexlPermissionViolation(
         new JexlException(new JexlInfo("a ===", 1, 1), "syntax", null), "a ===", true);
+  }
+
+  @Test
+  public void testDefaultAllowlistAllowsBuiltInsAndColumnTypes() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      Assert.assertEquals("abc",
+          EL.compile("bytes:toString(b)").execute(new ELContext().add("b", Bytes.toBytes("abc"))).getObject());
+      Assert.assertEquals(10,
+          EL.compile("t.getHour()").execute(new ELContext().add("t", LocalTime.of(10, 30))).getObject());
+      Assert.assertEquals("x", EL.compile("arr.get(0)")
+          .execute(new ELContext().add("arr", new ArrayList<>(Collections.singletonList("x")))).getObject());
+      Map<String, Object> map = new HashMap<>();
+      map.put("k", "v");
+      Assert.assertEquals("v", EL.compile("m['k']").execute(new ELContext().add("m", map)).getObject());
+      Map<String, Object> linkedMap = new LinkedHashMap<>();
+      linkedMap.put("k", "v");
+      Assert.assertEquals("v", EL.compile("m['k']").execute(new ELContext().add("m", linkedMap)).getObject());
+      Assert.assertEquals(0.0d, EL.compile("var lookup = { 'Closed Lost' : 0.0d }; lookup[StageName];")
+          .execute(new ELContext().add("StageName", "Closed Lost")).getObject());
+      ELContext stage = new ELContext().add("ctx", new ELContext.Context("PRODUCTION", "stage1"));
+      Assert.assertEquals("stage1", EL.compile("ctx.name").execute(stage).getObject());
+      Assert.assertEquals("PRODUCTION", EL.compile("ctx.environment").execute(stage).getObject());
+      Assert.assertEquals(1,
+          EL.compile("this.getValue('a')").execute(new ELContext().add("this", new Row("a", 1))).getObject());
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistBlocksRestrictedMethods() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext bytes = new ELContext().add("a", Bytes.toBytes("a")).add("b", Bytes.toBytes("b"));
+      assertPermissionMessage("bytes:compareTo(a, b)", bytes, "Method or class 'compareTo' is not allowlisted.");
+      assertPermissionMessage("bytes:equals(a, b)", bytes, "Method or class 'equals' is not allowlisted.");
+      ELContext row = new ELContext().add("this", new Row("a", 1));
+      assertPermissionMessage("this.add('b', 2)", row, "Method or class 'add' is not allowlisted.");
+      assertPermissionMessage("this.setValue(0, 2)", row, "Method or class 'setValue' is not allowlisted.");
+      assertPermissionMessage("this.getFields()", row, "Method or class 'getFields' is not allowlisted.");
+      ELContext stage = new ELContext().add("ctx", new ELContext.Context("PRODUCTION", "stage1"));
+      assertPermissionMessage("ctx.toString()", stage, "Method or class 'toString' is not allowlisted.");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistCoversDefaultFunctions() {
+    Set<String> allowed = DefaultJexlAllowlist.get().stream()
+        .map(JexlAllowlist::getClassName)
+        .collect(Collectors.toSet());
+    for (Object function : new EL.DefaultFunctions().functions().values()) {
+      String className = ((Class<?>) function).getName();
+      Assert.assertTrue(className + " is not in DefaultJexlAllowlist", allowed.contains(className));
+    }
   }
 
   @Test
