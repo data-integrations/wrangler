@@ -188,29 +188,36 @@ public final class EL {
    * @return an {@link ELException} describing the evaluation error
    * @throws ELPermissionException if the exception is caused by a JEXL sandbox permission violation
    */
-  static ELException handleJexlException(
+  private static ELException handleJexlException(
       JexlException e, String expression, boolean allowlistEnabled) {
-    JexlInfo info = e.getInfo();
-    Object detail = (info == null || info.getDetail() == null) ? expression : info.getDetail();
-    int line = info == null ? 0 : info.getLine();
-    int column = info == null ? 0 : info.getColumn();
-    String baseErrorMessage = String.format(
-        "Error encountered while evaluating '%s', at line '%d' and column '%d'.",
-        detail, line, column);
+    checkJexlPermissionViolation(e, expression, allowlistEnabled);
+    return new ELException(
+        String.format("%s Make sure the JEXL transformation is valid.",
+            formatBaseErrorMessage(e, expression)),
+        e);
+  }
 
+  /**
+   * Throws an {@link ELPermissionException} if the given {@link JexlException} represents a JEXL
+   * sandbox permission violation while the allowlist is enabled.
+   *
+   * @param e                the JEXL exception to inspect
+   * @param expression       the source expression being evaluated
+   * @param allowlistEnabled whether the JEXL allowlist sandbox is enabled
+   * @throws ELPermissionException if the exception is caused by a JEXL sandbox permission violation
+   */
+  public static void checkJexlPermissionViolation(
+      JexlException e, String expression, boolean allowlistEnabled) {
     if (isJexlPermissionViolation(e, allowlistEnabled)) {
-      String blockedErrorDetail = getBlockedDetail(e).map(blocked -> " " + blocked).orElse("");
+      String blockedErrorDetail = getBlockedDetail(e).map(detail -> " " + detail).orElse("");
       throw new ELPermissionException(
           String.format(
               "%s%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                   + "methods, and properties.",
-              baseErrorMessage,
+              formatBaseErrorMessage(e, expression),
               blockedErrorDetail),
           e);
     }
-
-    return new ELException(
-        String.format("%s Make sure the JEXL transformation is valid.", baseErrorMessage), e);
   }
 
   private static Optional<String> getBlockedDetail(JexlException e) {
@@ -230,6 +237,16 @@ public final class EL {
           : Optional.of(String.format("Property '%s' is not allowlisted.", property));
     }
     return Optional.empty();
+  }
+
+  private static String formatBaseErrorMessage(JexlException e, String expression) {
+    JexlInfo info = e.getInfo();
+    Object detail = (info == null || info.getDetail() == null) ? expression : info.getDetail();
+    int line = info == null ? 0 : info.getLine();
+    int column = info == null ? 0 : info.getColumn();
+    return String.format(
+        "Error encountered while evaluating '%s', at line '%d' and column '%d'.",
+        detail, line, column);
   }
 
   private static boolean isJexlPermissionViolation(JexlException e, boolean allowlistEnabled) {
