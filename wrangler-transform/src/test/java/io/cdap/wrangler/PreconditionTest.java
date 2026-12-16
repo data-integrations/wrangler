@@ -88,6 +88,31 @@ public class PreconditionTest {
   }
 
   @Test
+  public void testGetClassAndForNameBlockedWithSandboxEnabled() throws Exception {
+    DirectiveContext context = createSandboxContext();
+    Row row = new Row("body", "test");
+
+    assertPermissionDenied(
+        new Precondition("''.getClass().forName('java.lang.Runtime') != null", context),
+        row, JexlException.Method.class);
+    assertPermissionDenied(
+        new Precondition("''.getClass().getName() == 'java.lang.String'", context),
+        row, JexlException.Method.class);
+    assertPermissionDenied(
+        new Precondition("body.getClass() != null", context),
+        row, JexlException.Method.class);
+    assertPermissionDenied(
+        new Precondition("''.class != null", context),
+        row, JexlException.Property.class);
+    assertPermissionDenied(
+        new Precondition("body.class != null", context),
+        row, JexlException.Property.class);
+    assertPermissionDenied(
+        new Precondition("(1).TYPE != null", context),
+        row, JexlException.Property.class);
+  }
+
+  @Test
   public void testDisallowedConstructorBlockedWithSandboxEnabled() throws Exception {
     DirectiveContext context = createSandboxContext();
     Row row = new Row("body", "test");
@@ -200,24 +225,27 @@ public class PreconditionTest {
 
   @Test
   public void testDisallowedPreconditionFailsPipelineForAllOnErrorStrategies() throws Exception {
-    String exploit =
-        "body.getClass().forName(\"java.lang.Runtime\").getMethod(\"getRuntime\").invoke(null) != null";
-    for (String onError : ImmutableList.of("fail-pipeline", "skip-error", "send-to-error-port")) {
-      Wrangler wrangler = createAndInitWrangler(
-          exploit, onError, /* allowlistConfigEnabled= */ true, /* featureFlagEnabled= */ true);
-      MockEmitter<StructuredRecord> emitter = new MockEmitter<>();
-      StructuredRecord record = StructuredRecord.builder(SCHEMA).set("body", "hello").build();
-      try {
-        wrangler.transform(record, emitter);
-        Assert.fail("Expected ProgramFailureException for on-error=" + onError);
-      } catch (ProgramFailureException e) {
-        Assert.assertTrue(
-            "Expected ELPermissionException in causal chain for on-error=" + onError,
-            WranglerErrorUtil.isCriticalException(e));
-        Assert.assertTrue(emitter.getEmitted().isEmpty());
-        Assert.assertTrue(emitter.getErrors().isEmpty());
-      } finally {
-        wrangler.destroy();
+    for (String exploit : ImmutableList.of(
+        "body.getClass().forName(\"java.lang.Runtime\").getMethod(\"getRuntime\").invoke(null) != null",
+        "''.getClass().forName('java.lang.Runtime') != null",
+        "''.class != null")) {
+      for (String onError : ImmutableList.of("fail-pipeline", "skip-error", "send-to-error-port")) {
+        Wrangler wrangler = createAndInitWrangler(
+            exploit, onError, /* allowlistConfigEnabled= */ true, /* featureFlagEnabled= */ true);
+        MockEmitter<StructuredRecord> emitter = new MockEmitter<>();
+        StructuredRecord record = StructuredRecord.builder(SCHEMA).set("body", "hello").build();
+        try {
+          wrangler.transform(record, emitter);
+          Assert.fail("Expected ProgramFailureException for exploit=" + exploit + ", on-error=" + onError);
+        } catch (ProgramFailureException e) {
+          Assert.assertTrue(
+              "Expected ELPermissionException in causal chain for on-error=" + onError,
+              WranglerErrorUtil.isCriticalException(e));
+          Assert.assertTrue(emitter.getEmitted().isEmpty());
+          Assert.assertTrue(emitter.getErrors().isEmpty());
+        } finally {
+          wrangler.destroy();
+        }
       }
     }
   }

@@ -19,6 +19,7 @@ package io.cdap.wrangler.executor;
 import io.cdap.cdap.api.data.format.StructuredRecord;
 import io.cdap.cdap.api.data.schema.Schema;
 import io.cdap.wrangler.TestingRig;
+import io.cdap.wrangler.api.DefaultJexlAllowlist;
 import io.cdap.wrangler.api.DirectiveConfig;
 import io.cdap.wrangler.api.DirectiveContext;
 import io.cdap.wrangler.api.ErrorRecord;
@@ -130,6 +131,29 @@ public class RecipePipelineExecutorTest {
               .contains(
                   "Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                       + "methods, and properties."));
+      Assert.assertTrue(pipeline.errors().isEmpty());
+    }
+  }
+
+  @Test
+  public void testGetClassForNameFailsOnFirstRowWithDefaultAllowlist() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    DirectiveContext directiveContext = new ConfigDirectiveContext(config, true);
+    RecipePipeline<Row, StructuredRecord, ErrorRecord> pipeline =
+        TestingRig.execute(
+            new String[] {"set-column :out exp:{ ''.getClass().forName('java.lang.Runtime') }"},
+            directiveContext);
+    try {
+      pipeline.execute(Arrays.asList(new Row("a", "val1"), new Row("a", "val2")));
+      Assert.fail("Expected RecipeException when JEXL reflection access occurs");
+    } catch (RecipeException e) {
+      Assert.assertEquals(0, e.getRowIndex());
+      Assert.assertEquals(1, e.getDirectiveIndex());
+      Assert.assertTrue(e.getCause() instanceof ELPermissionException);
+      Assert.assertTrue(
+          e.getMessage(),
+          e.getMessage().contains("Method or class 'getClass' is not allowlisted."));
       Assert.assertTrue(pipeline.errors().isEmpty());
     }
   }

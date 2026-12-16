@@ -31,19 +31,31 @@ import io.cdap.wrangler.api.DirectiveContext;
 import io.cdap.wrangler.api.JexlAllowlist;
 import io.cdap.wrangler.utils.ArithmeticOperations;
 import io.cdap.wrangler.utils.DecimalTransform;
+import org.apache.commons.jexl3.JexlArithmetic;
 import org.apache.commons.jexl3.JexlBuilder;
 import org.apache.commons.jexl3.JexlEngine;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlInfo;
+import org.apache.commons.jexl3.JexlOperator;
 import org.apache.commons.jexl3.JexlScript;
+import org.apache.commons.jexl3.introspection.JexlMethod;
+import org.apache.commons.jexl3.introspection.JexlPropertyGet;
+import org.apache.commons.jexl3.introspection.JexlPropertySet;
 import org.apache.commons.jexl3.introspection.JexlSandbox;
+import org.apache.commons.jexl3.introspection.JexlUberspect;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.lang3.StringEscapeUtils;
 import org.apache.commons.logging.Log;
 
+import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Member;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -57,6 +69,35 @@ import javax.annotation.Nullable;
 public final class EL {
 
   private static volatile boolean used;
+
+  private static final Log NULL_LOGGER = new NullLogger();
+  private static final JexlUberspect SANDBOXED_UBERSPECT =
+      new SandboxedJexlUberspect(new JexlBuilder().logger(NULL_LOGGER).create().getUberspect());
+
+  /**
+   * Class names that are never allowed to be registered in the JEXL sandbox.
+   */
+  private static final Set<String> DISALLOWED_SANDBOX_CLASSES = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          Class.class.getName(),
+          ClassLoader.class.getName())));
+
+  /**
+   * Method names that are always blocked when the JEXL allowlist sandbox is enabled, even for
+   * wildcard allowlist rules ({@code *}).
+   */
+  private static final Set<String> BLOCKED_METHODS = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          "getClass", "forName", "getClassLoader", "getContextClassLoader",
+          "newInstance", "wait", "notify", "notifyAll")));
+
+  /**
+   * Reflection-related property names that are blocked on non-map targets and on POJO property
+   * lookups when the JEXL allowlist sandbox is enabled.
+   */
+  private static final Set<String> BLOCKED_PROPERTIES = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(
+          "class", "classLoader", "contextClassLoader", "declaringClass", "TYPE")));
 
   /**
    * Options applied to every script compiled by this class, scoped to the thread that
@@ -130,14 +171,12 @@ public final class EL {
     used = true;
     CompileOptions options = COMPILE_OPTIONS.get();
     boolean allowlistEnabled = options.isAllowlistEnabled();
-    JexlSandbox sandbox = createSandbox(options.getJexlAllowlist(), allowlistEnabled);
-    JexlEngine engine = new JexlBuilder()
-      .sandbox(sandbox)
+    JexlEngine engine = createJexlBuilder(options.getJexlAllowlist(), allowlistEnabled)
       .namespaces(registration.functions())
       .silent(false)
       .cache(1024)
       .strict(true)
-      .logger(new NullLogger())
+      .logger(NULL_LOGGER)
       .create();
 
     try {
@@ -255,6 +294,24 @@ public final class EL {
   }
 
   /**
+   * Creates a {@link JexlBuilder} configured with the JEXL allowlist sandbox and hardened
+   * uberspect when allowlisting is enabled.
+   *
+   * @param allowlist        the allowlist rules
+   * @param allowlistEnabled whether the JEXL allowlist sandbox is enabled
+   * @return a configured {@link JexlBuilder}
+   */
+  public static JexlBuilder createJexlBuilder(
+      @Nullable List<JexlAllowlist> allowlist, boolean allowlistEnabled) {
+    JexlBuilder builder = new JexlBuilder();
+    if (allowlistEnabled) {
+      builder.sandbox(createSandbox(allowlist, true));
+      builder.uberspect(SANDBOXED_UBERSPECT);
+    }
+    return builder;
+  }
+
+  /**
    * Creates a JEXL sandbox.
    *
    * @param allowlist       the allowlist
@@ -282,33 +339,45 @@ public final class EL {
    */
   private static void applyAllowlistRule(JexlSandbox sandbox, JexlAllowlist rule) {
     String className = rule.getClassName();
-
-    if (rule.allowAllMethods() && rule.allowAllProperties()) {
-      sandbox.white(className);
-    } else {
-      // configure sandbox permissions: blocklist or allowlist is configured for properties and methods.
-      // if blockAllMethods = true, a blocklist is configured to block all methods for the class.
-      // if blockAllMethods = false, a allowlist is configured which allows only mentioned methods.
-      // Similarly for properties.
-      JexlSandbox.Permissions permissions = sandbox.permissions(
-          className,
-          !rule.blockAllProperties(),
-          !rule.blockAllProperties(),
-          !rule.blockAllMethods());
-
-      applyMethodPermissions(rule, permissions);
-      applyPropertyPermissions(rule, permissions);
+    if (DISALLOWED_SANDBOX_CLASSES.contains(className)) {
+      return;
     }
-  }
 
-  private static void applyMethodPermissions(JexlAllowlist rule, JexlSandbox.Permissions permissions) {
-    if (!rule.allowAllMethods() && !rule.blockAllMethods()) {
-      rule.getMethods().forEach(method -> permissions.execute(method));
+    boolean allowAllProperties = rule.allowAllProperties();
+    boolean blockAllProperties = rule.blockAllProperties();
+    boolean allowAllMethods = rule.allowAllMethods();
+    boolean blockAllMethods = rule.blockAllMethods();
+
+    List<String> filteredMethods = Collections.emptyList();
+    if (!allowAllMethods && !blockAllMethods) {
+      filteredMethods = rule.getMethods().stream()
+          .filter(method -> !BLOCKED_METHODS.contains(method))
+          .collect(Collectors.toList());
+      if (filteredMethods.isEmpty()) {
+        blockAllMethods = true;
+      }
     }
-  }
 
-  private static void applyPropertyPermissions(JexlAllowlist rule, JexlSandbox.Permissions permissions) {
-    if (!rule.allowAllProperties() && !rule.blockAllProperties()) {
+    // For properties: allowlist (true) when allowAllProperties or explicit list;
+    // blocklist (false) with an empty set blocks all properties when blockAllProperties.
+    boolean propertyWhite = !blockAllProperties;
+    // For methods: blocklist (false) when allowAllMethods (populated with BLOCKED_METHODS)
+    // or blockAllMethods (empty set blocks all methods); allowlist (true) for an explicit list.
+    boolean methodWhite = !allowAllMethods && !blockAllMethods;
+
+    JexlSandbox.Permissions permissions = sandbox.permissions(
+        className,
+        propertyWhite,
+        propertyWhite,
+        methodWhite);
+
+    if (allowAllMethods) {
+      BLOCKED_METHODS.forEach(permissions::execute);
+    } else if (!blockAllMethods) {
+      filteredMethods.forEach(permissions::execute);
+    }
+
+    if (!allowAllProperties && !blockAllProperties) {
       rule.getProperties().forEach(property -> {
         permissions.read(property);
         permissions.write(property);
@@ -471,6 +540,170 @@ public final class EL {
     @Override
     public void warn(Object o, Throwable throwable) {
 
+    }
+  }
+
+  /**
+   * Hardened {@link JexlUberspect} wrapper that blocks {@code Object.getClass()}, reflection-related
+   * property access (such as {@code .class} and {@code .TYPE}), {@link Class} reflection methods on
+   * allowlisted classes and registered function namespaces, and methods returning {@link Class},
+   * {@link ClassLoader}, or reflection/invoke handles.
+   */
+  private static final class SandboxedJexlUberspect implements JexlUberspect {
+    private static final List<PropertyResolver> MAP_ONLY_RESOLVER =
+        Collections.singletonList(JexlResolver.MAP);
+    private static final Method[] CLASS_PUBLIC_METHODS = Class.class.getMethods();
+
+    private final JexlUberspect delegate;
+
+    private SandboxedJexlUberspect(JexlUberspect delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public void setClassLoader(ClassLoader loader) {
+      delegate.setClassLoader(loader);
+    }
+
+    @Override
+    public int getVersion() {
+      return delegate.getVersion();
+    }
+
+    @Override
+    public JexlMethod getConstructor(Object ctorHandle, Object... args) {
+      JexlMethod ctor = delegate.getConstructor(ctorHandle, args);
+      if (ctor != null && isDisallowedReturnType(ctor.getReturnType())) {
+        return null;
+      }
+      return ctor;
+    }
+
+    @Override
+    public JexlMethod getMethod(Object obj, String method, Object... args) {
+      if (obj == null || method == null || obj instanceof ClassLoader || BLOCKED_METHODS.contains(method)) {
+        return null;
+      }
+      int argCount = args == null ? 0 : args.length;
+      if (obj instanceof Class<?>
+          && (!hasPublicStaticMethod((Class<?>) obj, method, argCount)
+              || hasPublicClassMethod(method, argCount))) {
+        return null;
+      }
+      JexlMethod jexlMethod = delegate.getMethod(obj, method, args);
+      if (jexlMethod != null && isDisallowedReturnType(jexlMethod.getReturnType())) {
+        return null;
+      }
+      return jexlMethod;
+    }
+
+    @Override
+    public List<PropertyResolver> getResolvers(JexlOperator op, Object obj) {
+      return delegate.getResolvers(op, obj);
+    }
+
+    @Override
+    public JexlPropertyGet getPropertyGet(Object obj, Object identifier) {
+      return getPropertyGet(null, obj, identifier);
+    }
+
+    @Override
+    public JexlPropertyGet getPropertyGet(List<PropertyResolver> resolvers, Object obj, Object identifier) {
+      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader) {
+        return null;
+      }
+      if (identifier != null && BLOCKED_PROPERTIES.contains(identifier.toString())) {
+        if (isMapKeyAccess(resolvers, obj)) {
+          return delegate.getPropertyGet(MAP_ONLY_RESOLVER, obj, identifier);
+        }
+        return null;
+      }
+      return delegate.getPropertyGet(resolvers, obj, identifier);
+    }
+
+    @Override
+    public JexlPropertySet getPropertySet(Object obj, Object identifier, Object arg) {
+      return getPropertySet(null, obj, identifier, arg);
+    }
+
+    @Override
+    public JexlPropertySet getPropertySet(
+        List<PropertyResolver> resolvers, Object obj, Object identifier, Object arg) {
+      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader) {
+        return null;
+      }
+      if (identifier != null && BLOCKED_PROPERTIES.contains(identifier.toString())) {
+        if (isMapKeyAccess(resolvers, obj)) {
+          return delegate.getPropertySet(MAP_ONLY_RESOLVER, obj, identifier, arg);
+        }
+        return null;
+      }
+      return delegate.getPropertySet(resolvers, obj, identifier, arg);
+    }
+
+    @Override
+    public Iterator<?> getIterator(Object obj) {
+      return delegate.getIterator(obj);
+    }
+
+    @Override
+    public JexlArithmetic.Uberspect getArithmetic(JexlArithmetic arithmetic) {
+      return delegate.getArithmetic(arithmetic);
+    }
+
+    private static boolean isMapKeyAccess(@Nullable List<PropertyResolver> resolvers, Object obj) {
+      return obj instanceof Map<?, ?>
+          && (resolvers == null
+              || (!resolvers.isEmpty() && resolvers.get(0) == JexlResolver.MAP));
+    }
+
+    private static boolean isDisallowedReturnType(@Nullable Class<?> returnType) {
+      if (returnType == null) {
+        return false;
+      }
+      Class<?> baseType = returnType;
+      while (baseType.isArray()) {
+        baseType = baseType.getComponentType();
+      }
+      if (Class.class.isAssignableFrom(baseType)
+          || ClassLoader.class.isAssignableFrom(baseType)
+          || Member.class.isAssignableFrom(baseType)
+          || AccessibleObject.class.isAssignableFrom(baseType)) {
+        return true;
+      }
+      String name = baseType.getName();
+      return name.startsWith("java.lang.reflect.") || name.startsWith("java.lang.invoke.");
+    }
+
+    private static boolean hasPublicStaticMethod(Class<?> clazz, String methodName, int argCount) {
+      if (clazz == null || clazz == Class.class || clazz == Object.class) {
+        return false;
+      }
+      for (Method m : clazz.getMethods()) {
+        if (m.getName().equals(methodName)
+            && Modifier.isStatic(m.getModifiers())
+            && m.getDeclaringClass() != Class.class
+            && m.getDeclaringClass() != Object.class
+            && matchesArgCount(m, argCount)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static boolean hasPublicClassMethod(String methodName, int argCount) {
+      for (Method m : CLASS_PUBLIC_METHODS) {
+        if (m.getName().equals(methodName) && matchesArgCount(m, argCount)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static boolean matchesArgCount(Method method, int argCount) {
+      return method.isVarArgs()
+          ? argCount >= method.getParameterCount() - 1
+          : method.getParameterCount() == argCount;
     }
   }
 }
