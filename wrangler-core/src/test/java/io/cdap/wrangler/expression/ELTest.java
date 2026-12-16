@@ -30,8 +30,11 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -330,6 +333,165 @@ public class ELTest {
           "Property 'Closed Lost' is not allowlisted.");
     } finally {
       EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistBlocksReflectionAndClassAccess() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("cls", Class.class)
+          .add("strCls", String.class)
+          .add("objCls", Object.class)
+          .add("loader", ELTest.class.getClassLoader());
+
+      List<String> blockedMethodExpressions = Arrays.asList(
+          "''.getClass()",
+          "s.getClass()",
+          "(1).getClass()",
+          "''.getClass().forName('java.lang.Runtime')",
+          "''.getClass().getName()",
+          "s.wait()",
+          "s.notify()",
+          "s.notifyAll()",
+          "forName('java.lang.Runtime')",
+          "math:forName('java.lang.Runtime')",
+          "math:getName()",
+          "math:getClassLoader()",
+          "math:getResourceAsStream('/etc/passwd')",
+          "string:forName('java.lang.ProcessBuilder')",
+          "date:newInstance()",
+          "arrays:toString()",
+          "arrays:getDeclaredMethods()",
+          "bytes:toString()",
+          "cls.forName('java.lang.Runtime')",
+          "strCls.forName('java.lang.Runtime')",
+          "strCls.getName()",
+          "objCls.getMethods()",
+          "loader.loadClass('java.lang.Runtime')"
+      );
+      for (String expr : blockedMethodExpressions) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+
+      List<String> blockedPropertyExpressions = Arrays.asList(
+          "''.class",
+          "s.class",
+          "s['class']",
+          "''['cl' + 'ass']",
+          "{ : }.class",
+          "{'a': 1}.class",
+          "{ : }.class.forName('java.lang.Runtime')",
+          "(1).TYPE",
+          "true.TYPE",
+          "(1)['TYPE']",
+          "s.class = null",
+          "s['class'] = null",
+          "strCls.classLoader",
+          "strCls['classLoader'] = null"
+      );
+      for (String expr : blockedPropertyExpressions) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testCustomAllowlistCannotBypassReflectionBlocking() throws Exception {
+    List<JexlAllowlist> customAllowlist = Arrays.asList(
+        new JexlAllowlist(Class.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(ClassLoader.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(URLClassLoader.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(String.class.getName(),
+            Arrays.asList("getClass", "length"), Collections.singletonList("*")),
+        new JexlAllowlist(Integer.class.getName(),
+            Collections.singletonList("getClass"), Collections.emptyList()),
+        new JexlAllowlist(ReflectionReturningBean.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")));
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("n", 42)
+          .add("cls", Class.class)
+          .add("loader", ELTest.class.getClassLoader())
+          .add("bean", new ReflectionReturningBean());
+
+      Assert.assertEquals(5, EL.compile("s.length()").execute(ctx).getObject());
+      assertPermissionMessage("s.getClass()", ctx, "Method or class 'getClass' is not allowlisted.");
+      // Explicit rule containing only blocked methods must block all methods, not allow all.
+      assertPermissionMessage("n.toString()", ctx, "Method or class 'toString' is not allowlisted.");
+      assertPermissionMessage("cls.forName('java.lang.Runtime')", ctx,
+          "Method or class 'forName' is not allowlisted.");
+      assertPermissionMessage("loader.loadClass('java.lang.Runtime')", ctx,
+          "Method or class 'loadClass' is not allowlisted.");
+      assertPermissionMessage("bean.targetType()", ctx,
+          "Method or class 'targetType' is not allowlisted.");
+      assertPermissionMessage("bean.customLoader()", ctx,
+          "Method or class 'customLoader' is not allowlisted.");
+      assertPermissionMessage("bean.targetTypes()", ctx,
+          "Method or class 'targetTypes' is not allowlisted.");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistPreservesSafeOperationsAndMapClassKey() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      Assert.assertEquals("economy",
+          EL.compile("{'class': 'economy'}['class']").execute(new ELContext()).getObject());
+      Assert.assertNull(
+          EL.compile("{'a': 1}['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("first",
+          EL.compile("var m = {'a': 1}; m['class'] = 'first'; m['class']").execute(new ELContext()).getObject());
+      Assert.assertNull(
+          EL.compile("var lookup = {'Closed Lost': 0.0d}; lookup[StageName];")
+              .execute(new ELContext().add("StageName", "Open")).getObject());
+      Assert.assertEquals("[a, b]",
+          EL.compile("arrays:toString(arr)")
+              .execute(new ELContext().add("arr", new Object[] {"a", "b"})).getObject());
+      Assert.assertEquals(true,
+          EL.compile("dq:isNumber('123')").execute(new ELContext()).getObject());
+      Assert.assertEquals(5,
+          EL.compile("math:abs(-5)").execute(new ELContext()).getObject());
+      Assert.assertEquals(new BigDecimal("12.34"),
+          EL.compile("new('java.math.BigDecimal', '12.34')").execute(new ELContext()).getObject());
+      assertPermissionMessage("new('java.io.File', '/tmp')", new ELContext(),
+          "Method or class 'java.io.File' is not allowlisted.");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  /**
+   * Test helper exposing methods that return reflection and classloader types.
+   */
+  public static final class ReflectionReturningBean {
+    public Class<?> targetType() {
+      return String.class;
+    }
+
+    public URLClassLoader customLoader() {
+      return new URLClassLoader(new URL[0]);
+    }
+
+    public Class<?>[] targetTypes() {
+      return new Class<?>[] {String.class};
     }
   }
 
