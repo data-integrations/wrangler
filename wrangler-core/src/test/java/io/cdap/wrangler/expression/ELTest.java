@@ -29,9 +29,13 @@ import org.apache.commons.jexl3.parser.JexlNode;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -243,9 +247,15 @@ public class ELTest {
       Assert.assertTrue(e.getMessage(), e.getMessage().contains("column '5'. Make sure"));
     }
 
-    // No-op when allowlist is disabled or exception is not a method/property violation.
+    // No-op when allowlist is disabled, exception has a runtime cause, or is not a method/property violation.
     EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", false);
     EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);
+    EL.checkJexlPermissionViolation(
+        new JexlException.Property((JexlNode) null, "1", new ArrayIndexOutOfBoundsException(1)),
+        "arr[1]", true);
+    EL.checkJexlPermissionViolation(
+        new JexlException.Method(new JexlInfo("x.foo()", 1, 1), "foo", new IllegalArgumentException("bad")),
+        "x.foo()", true);
     EL.checkJexlPermissionViolation(
         new JexlException(new JexlInfo("a ===", 1, 1), "syntax", null), "a ===", true);
   }
@@ -330,6 +340,152 @@ public class ELTest {
           "Property 'Closed Lost' is not allowlisted.");
     } finally {
       EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistBlocksReflectionAndClassAccess() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("strCls", String.class)
+          .add("loader", ELTest.class.getClassLoader());
+
+      for (String expr : Arrays.asList(
+          "''.getClass().forName('java.lang.Runtime')",
+          "s.wait()",
+          "new('java.io.File', '/tmp')",
+          "math:getName()",
+          "arrays:toString()",
+          "strCls.getName()",
+          "loader.loadClass('java.lang.Runtime')")) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+
+      for (String expr : Arrays.asList(
+          "''.class",
+          "''.Class",
+          "{'a': 1}.class",
+          "(1).TYPE",
+          "s.class = null",
+          "strCls.classLoader",
+          "strCls['classLoader'] = null")) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+
+      // JXLT template literals (including nested templates) must unwrap permission violations.
+      assertPermissionMessage("`#{''.getClass()}`", ctx, "Method or class 'getClass' is not allowlisted.");
+      assertPermissionMessage("`#{ \\`#{''.Class}\\` }`", ctx, "Property 'Class' is not allowlisted.");
+
+      // Non-permission runtime errors inside JXLT templates must remain ELException.
+      try {
+        EL.compile("`#{toInteger('abc')}`").execute(ctx);
+        Assert.fail("Expected ELException for invalid integer conversion inside JXLT");
+      } catch (ELPermissionException e) {
+        Assert.fail("Expected non-permission ELException, got ELPermissionException: " + e.getMessage());
+      } catch (ELException expected) {
+        Assert.assertNotNull(expected.getMessage());
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testCustomAllowlistCannotBypassReflectionBlocking() throws Exception {
+    List<JexlAllowlist> customAllowlist = Arrays.asList(
+        new JexlAllowlist(Class.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(URLClassLoader.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(Array.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(String.class.getName(),
+            Arrays.asList("getClass", "length"), Collections.singletonList("*")),
+        new JexlAllowlist(ReflectionReturningBean.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")));
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try (URLClassLoader urlLoader = new URLClassLoader(new URL[0])) {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("cls", Class.class)
+          .add("urlLoader", urlLoader)
+          .add("arrCls", Array.class)
+          .add("byteArr", new byte[] {1, 2})
+          .add("bean", new ReflectionReturningBean());
+
+      Assert.assertEquals(5, EL.compile("s.length()").execute(ctx).getObject());
+      Assert.assertEquals("order", EL.compile("bean.type").execute(ctx).getObject());
+      for (String expr : Arrays.asList(
+          "s.getClass()",
+          "cls.forName('java.lang.Runtime')",
+          "urlLoader.loadClass('java.lang.Runtime')",
+          "arrCls.getLength(byteArr)",
+          "bean.getTargetTypes()",
+          "bean.setContextClassLoader(null)")) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+      for (String expr : Arrays.asList(
+          "bean.targetTypes",
+          "bean.targetField",
+          "bean.contextClassLoader = null")) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistPreservesSafeOperationsAndMapClassKey() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      Assert.assertEquals("economy",
+          EL.compile("{'class': 'economy'}['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("first",
+          EL.compile("var m = {'a': 1}; m['class'] = 'first'; m['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("[a, b]",
+          EL.compile("arrays:toString(arr)")
+              .execute(new ELContext().add("arr", new Object[] {"a", "b"})).getObject());
+      Assert.assertEquals(5,
+          EL.compile("math:abs(-5)").execute(new ELContext()).getObject());
+      Assert.assertEquals(new BigDecimal("12.34"),
+          EL.compile("new('java.math.BigDecimal', '12.34')").execute(new ELContext()).getObject());
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test(expected = UnsupportedOperationException.class)
+  public void testSharedSandboxedUberspectRejectsSetClassLoader() {
+    EL.createJexlBuilder(DefaultJexlAllowlist.get(), true)
+        .loader(ELTest.class.getClassLoader())
+        .create();
+  }
+
+  /**
+   * Test helper exposing methods, getters, setters, and fields involving reflection and classloader types.
+   */
+  public static final class ReflectionReturningBean {
+    public final Class<?> targetField = String.class;
+
+    public Class<?>[] getTargetTypes() {
+      return new Class<?>[] {String.class};
+    }
+
+    public String getType() {
+      return "order";
+    }
+
+    public void setContextClassLoader(ClassLoader loader) {
+      // no-op test fixture
     }
   }
 
