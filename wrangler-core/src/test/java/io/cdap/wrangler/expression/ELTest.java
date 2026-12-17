@@ -29,9 +29,20 @@ import org.apache.commons.jexl3.parser.JexlNode;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.MutableCallSite;
+import java.lang.invoke.SwitchPoint;
+import java.lang.reflect.Array;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -243,9 +254,15 @@ public class ELTest {
       Assert.assertTrue(e.getMessage(), e.getMessage().contains("column '5'. Make sure"));
     }
 
-    // No-op when allowlist is disabled or exception is not a method/property violation.
+    // No-op when allowlist is disabled, exception has a runtime cause, or is not a method/property violation.
     EL.checkJexlPermissionViolation(methodViolation, "body.getClass()", false);
     EL.checkJexlPermissionViolation(propertyViolation, "bean.secret", false);
+    EL.checkJexlPermissionViolation(
+        new JexlException.Property((JexlNode) null, "1", new ArrayIndexOutOfBoundsException(1)),
+        "arr[1]", true);
+    EL.checkJexlPermissionViolation(
+        new JexlException.Method(new JexlInfo("x.foo()", 1, 1), "foo", new IllegalArgumentException("bad")),
+        "x.foo()", true);
     EL.checkJexlPermissionViolation(
         new JexlException(new JexlInfo("a ===", 1, 1), "syntax", null), "a ===", true);
   }
@@ -330,6 +347,475 @@ public class ELTest {
           "Property 'Closed Lost' is not allowlisted.");
     } finally {
       EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistBlocksReflectionAndClassAccess() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("strCls", String.class)
+          .add("loader", ELTest.class.getClassLoader());
+
+      for (String expr : Arrays.asList(
+          "''.getClass().forName('java.lang.Runtime')",
+          "s.wait()",
+          "new('java.io.File', '/tmp')",
+          "math:getName()",
+          "arrays:toString()",
+          "strCls.getName()",
+          "loader.loadClass('java.lang.Runtime')")) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+
+      for (String expr : Arrays.asList(
+          "''.class",
+          "''.Class",
+          "{'a': 1}.class",
+          "(1).TYPE",
+          "s.class = null",
+          "strCls.classLoader",
+          "strCls['classLoader'] = null")) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+
+      // JXLT template literals (including nested templates) must unwrap permission violations.
+      assertPermissionMessage("`#{''.getClass()}`", ctx, "Method or class 'getClass' is not allowlisted.");
+      assertPermissionMessage("`#{ \\`#{''.Class}\\` }`", ctx, "Property 'Class' is not allowlisted.");
+
+      // Non-permission runtime errors inside JXLT templates must remain ELException.
+      try {
+        EL.compile("`#{toInteger('abc')}`").execute(ctx);
+        Assert.fail("Expected ELException for invalid integer conversion inside JXLT");
+      } catch (ELPermissionException e) {
+        Assert.fail("Expected non-permission ELException, got ELPermissionException: " + e.getMessage());
+      } catch (ELException expected) {
+        Assert.assertNotNull(expected.getMessage());
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testCustomAllowlistCannotBypassReflectionBlocking() throws Exception {
+    List<JexlAllowlist> customAllowlist = Arrays.asList(
+        new JexlAllowlist(Class.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(URLClassLoader.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(Array.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(String.class.getName(),
+            Arrays.asList("getClass", "length"), Collections.singletonList("*")),
+        new JexlAllowlist(ReflectionReturningBean.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")));
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try (URLClassLoader urlLoader = new URLClassLoader(new URL[0])) {
+      ELContext ctx = new ELContext()
+          .add("s", "hello")
+          .add("cls", Class.class)
+          .add("urlLoader", urlLoader)
+          .add("arrCls", Array.class)
+          .add("byteArr", new byte[] {1, 2})
+          .add("bean", new ReflectionReturningBean());
+
+      Assert.assertEquals(5, EL.compile("s.length()").execute(ctx).getObject());
+      Assert.assertEquals("order", EL.compile("bean.type").execute(ctx).getObject());
+      for (String expr : Arrays.asList(
+          "s.getClass()",
+          "cls.forName('java.lang.Runtime')",
+          "urlLoader.loadClass('java.lang.Runtime')",
+          "arrCls.getLength(byteArr)",
+          "bean.getTargetTypes()",
+          "bean.setContextClassLoader(null)")) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+      for (String expr : Arrays.asList(
+          "bean.targetTypes",
+          "bean.targetField",
+          "bean.contextClassLoader = null")) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testCachedSettersAndConstructorsBlockDisallowedValuesAcrossRows() throws Exception {
+    List<JexlAllowlist> customAllowlist = Arrays.asList(
+        new JexlAllowlist(HashMap.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(ValueHolder.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(LoaderHolder.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(CustomDuck.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")));
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try (URLClassLoader urlLoader = new URLClassLoader(new URL[0])) {
+      Map<String, Object> map = new HashMap<>();
+      ValueHolder holder = new ValueHolder("init");
+      CustomDuck duck = new CustomDuck();
+      Object[] objArr = new Object[] {"init"};
+      Class<?>[] classArr = new Class<?>[] {String.class};
+
+      for (String expr : Arrays.asList(
+          "m['k'] = v",
+          "b.val = v",
+          "b.objField = v",
+          "d['k'] = v",
+          "arr[0] = v",
+          "new('" + ValueHolder.class.getName() + "', v)")) {
+        EL compiled = EL.compile(expr);
+        ELContext ctx = new ELContext()
+            .add("m", map)
+            .add("b", holder)
+            .add("d", duck)
+            .add("arr", objArr);
+        // Row 1 primes the AST cache with a safe String value.
+        ctx.set("v", "ok");
+        compiled.execute(ctx);
+        // Row 2 with Class and Class[] must be rejected instead of reusing the cached executor.
+        ctx.set("v", String.class);
+        assertCompiledPermissionDenied(compiled, ctx, expr);
+        ctx.set("v", classArr);
+        assertCompiledPermissionDenied(compiled, ctx, expr);
+        // Row 3 with a safe value recovers cleanly.
+        ctx.set("v", "ok2");
+        compiled.execute(ctx);
+      }
+
+      // Single-row loop priming must also be blocked on the second iteration.
+      assertPermissionMessage(
+          "for (var x : ['ok', cls]) { m['k'] = x; }",
+          new ELContext().add("m", map).add("cls", String.class),
+          "Property 'k' is not allowlisted.");
+
+      // Priming typed ClassLoader setters/constructors with null must not allow URLClassLoader on row 2.
+      for (String expr : Arrays.asList(
+          "b.customLoader = v",
+          "new('" + LoaderHolder.class.getName() + "', v)")) {
+        EL compiled = EL.compile(expr);
+        ELContext ctx = new ELContext().add("b", holder);
+        ctx.set("v", null);
+        compiled.execute(ctx);
+        ctx.set("v", urlLoader);
+        assertCompiledPermissionDenied(compiled, ctx, expr);
+        ctx.set("v", null);
+        compiled.execute(ctx);
+      }
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testCustomAllowlistBlocksReflectionAndInvokeSubtypes() throws Exception {
+    CustomInvocationHandler handler = new CustomInvocationHandler();
+    Runnable proxy = (Runnable) Proxy.newProxyInstance(
+        ELTest.class.getClassLoader(), new Class<?>[] {Runnable.class}, handler);
+    CustomCallSite callSite = new CustomCallSite();
+    CustomSwitchPoint switchPoint = new CustomSwitchPoint();
+
+    List<JexlAllowlist> customAllowlist = Arrays.asList(
+        new JexlAllowlist(proxy.getClass().getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(CustomInvocationHandler.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(CustomCallSite.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(CustomSwitchPoint.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")));
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("proxy", proxy)
+          .add("handler", handler)
+          .add("cs", callSite)
+          .add("sp", switchPoint);
+      for (String expr : Arrays.asList(
+          "proxy.run()",
+          "handler.invoke(null, null, null)",
+          "cs.setTarget(null)",
+          "sp.hasBeenInvalidated()")) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
+      }
+      assertPermissionMessage("cs.target = null", ctx, "Property 'target' is not allowlisted.");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistPreservesSafeOperationsAndMapClassKey() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      Assert.assertEquals("economy",
+          EL.compile("{'class': 'economy'}['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("first",
+          EL.compile("var m = {'a': 1}; m['class'] = 'first'; m['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("[a, b]",
+          EL.compile("arrays:toString(arr)")
+              .execute(new ELContext().add("arr", new Object[] {"a", "b"})).getObject());
+      Assert.assertEquals(5,
+          EL.compile("math:abs(-5)").execute(new ELContext()).getObject());
+      Assert.assertEquals(new BigDecimal("12.34"),
+          EL.compile("new('java.math.BigDecimal', '12.34')").execute(new ELContext()).getObject());
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testDefaultAllowlistAllowsArrayListAndMapIndexing() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      List<String> list = new ArrayList<>(Arrays.asList("first", "second"));
+      Map<String, Object> lookup = new HashMap<>();
+      lookup.put("a", 1);
+      ELContext ctx = new ELContext()
+          .add("text", "alpha beta")
+          .add("bytes", Bytes.toBytes("abc"))
+          .add("list", list)
+          .add("lookup", lookup)
+          .add("nullCol", null);
+
+      Assert.assertEquals("alpha", EL.compile("text.split(' ')[0]").execute(ctx).getObject());
+      Assert.assertEquals(true, EL.compile("'a' =~ ['a', 'b']").execute(ctx).getObject());
+      Assert.assertEquals(false, EL.compile("'a' !~ ['a', 'b']").execute(ctx).getObject());
+      Assert.assertEquals(true, EL.compile("'alpha' =~ text.split(' ')").execute(ctx).getObject());
+      Assert.assertEquals(false, EL.compile("'missing' =~ text.split(' ')").execute(ctx).getObject());
+      Assert.assertEquals(true, EL.compile("10 =~ [10, 20]").execute(ctx).getObject());
+      Assert.assertEquals(true, EL.compile("text.split(' ').contains('alpha')").execute(ctx).getObject());
+      Assert.assertEquals(1, EL.compile("text.split(' ').indexOf('beta')").execute(ctx).getObject());
+      Assert.assertEquals("alpha", EL.compile("text.split(' ').get(0)").execute(ctx).getObject());
+      Assert.assertEquals("z", EL.compile("var a = ['x', 'y']; a.set(0, 'z'); a[0]").execute(ctx).getObject());
+      Assert.assertEquals((byte) 'a', EL.compile("bytes[0]").execute(ctx).getObject());
+      Assert.assertEquals("c", EL.compile("[['a', 'b'], ['c', 'd']][1][0]").execute(ctx).getObject());
+      Assert.assertEquals("z", EL.compile("var a = ['x', 'y']; a[0] = 'z'; a[0]").execute(ctx).getObject());
+      Assert.assertEquals("first", EL.compile("list[0]").execute(ctx).getObject());
+      Assert.assertEquals("z", EL.compile("list[0] = 'z'; list[0]").execute(ctx).getObject());
+      Assert.assertEquals("zero", EL.compile("{0: 'zero'}[0]").execute(ctx).getObject());
+      Assert.assertNull(EL.compile("{'0': 'strZero'}[0]").execute(ctx).getObject());
+      Assert.assertEquals(true,
+          EL.compile("var m = {0: 'a'}; m[0] = 'b'; m.size() == 1 && m[0] == 'b'").execute(ctx).getObject());
+      Assert.assertNull(EL.compile("lookup[nullCol]").execute(ctx).getObject());
+      Assert.assertEquals("sale", EL.compile("{'TYPE': 'sale'}.TYPE").execute(ctx).getObject());
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test
+  public void testArrayAndIndexingSecurityAndRestrictiveAllowlists() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    EL.initialize(new ConfigDirectiveContext(config, true));
+    try {
+      ELContext ctx = new ELContext()
+          .add("text", "alpha beta")
+          .add("classArr", new Class<?>[] {String.class})
+          .add("methodArr", String.class.getMethods())
+          .add("loaderArr", new ClassLoader[] {ELTest.class.getClassLoader()})
+          .add("objArr", new Object[] {"ok"})
+          .add("strCls", String.class)
+          .add("pojo", new IndexedPojo());
+
+      assertPermissionMessage("text.split(' ').clone()", ctx, "Method or class 'clone' is not allowlisted.");
+      assertPermissionMessage("classArr.contains(strCls)", ctx, "Method or class 'contains' is not allowlisted.");
+      assertPermissionMessage("classArr.get(0)", ctx, "Method or class 'get' is not allowlisted.");
+      assertPermissionMessage("objArr.set(0, strCls)", ctx, "Method or class 'set' is not allowlisted.");
+      for (String expr : Arrays.asList(
+          "text.split(' ').class",
+          "text.split(' ')['0']",
+          "classArr[0]",
+          "methodArr[0]",
+          "loaderArr[0]",
+          "pojo[0]")) {
+        assertPermissionMessage(expr, ctx, "Property '");
+      }
+
+      // Verify AST cache transition: row 1 String[] succeeds, row 2 Class<?>[] on same EL fails.
+      EL indexedEl = EL.compile("arr[0]");
+      Assert.assertEquals("ok",
+          indexedEl.execute(new ELContext().add("arr", new String[] {"ok"})).getObject());
+      try {
+        indexedEl.execute(new ELContext().add("arr", new Class<?>[] {String.class}));
+        Assert.fail("Expected ELPermissionException when Class<?>[] replaces String[] on cached AST");
+      } catch (ELPermissionException expected) {
+        Assert.assertTrue(expected.getMessage(),
+            expected.getMessage().contains("Property '0' is not allowlisted."));
+      }
+    } finally {
+      EL.reset();
+    }
+
+    // Custom restrictive allowlist blocking list[0] and map[null].
+    List<JexlAllowlist> restrictiveAllowlist = Arrays.asList(
+        new JexlAllowlist(ArrayList.class.getName(), Collections.singletonList("size"), Collections.emptyList()),
+        new JexlAllowlist(HashMap.class.getName(), Collections.emptyList(), Collections.singletonList("allowedKey")));
+    DirectiveConfig restrictiveConfig =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, restrictiveAllowlist));
+    EL.initialize(new ConfigDirectiveContext(restrictiveConfig, true));
+    try {
+      Map<String, String> restrictedMap = new HashMap<>();
+      restrictedMap.put("allowedKey", "ok");
+      ELContext ctx = new ELContext()
+          .add("list", new ArrayList<>(Collections.singletonList("first")))
+          .add("map", restrictedMap)
+          .add("nullKey", null);
+      Assert.assertEquals(1, EL.compile("list.size()").execute(ctx).getObject());
+      Assert.assertEquals("ok", EL.compile("map['allowedKey']").execute(ctx).getObject());
+      assertPermissionMessage("list[0]", ctx, "Property '0' is not allowlisted.");
+      assertPermissionMessage("map[nullKey]", ctx, "Make sure the JEXL transformation is valid");
+      assertPermissionMessage("map[nullKey] = 'x'", ctx, "Make sure the JEXL transformation is valid");
+    } finally {
+      EL.reset();
+    }
+  }
+
+  @Test(expected = UnsupportedOperationException.class)
+  public void testSharedSandboxedUberspectRejectsSetClassLoader() {
+    EL.createJexlBuilder(DefaultJexlAllowlist.get(), true)
+        .loader(ELTest.class.getClassLoader())
+        .create();
+  }
+
+  /**
+   * Non-allowlisted POJO exposing a duck-typed {@code get(int)} accessor.
+   */
+  public static final class IndexedPojo {
+    public String get(int index) {
+      return "item-" + index;
+    }
+  }
+
+  /**
+   * Test helper exposing methods, getters, setters, and fields involving reflection and classloader types.
+   */
+  public static final class ReflectionReturningBean {
+    public final Class<?> targetField = String.class;
+
+    public Class<?>[] getTargetTypes() {
+      return new Class<?>[] {String.class};
+    }
+
+    public String getType() {
+      return "order";
+    }
+
+    public void setContextClassLoader(ClassLoader loader) {
+      // no-op test fixture
+    }
+  }
+
+  /**
+   * Test helper with generic setter, public field, and typed ClassLoader setter for cache tests.
+   */
+  public static final class ValueHolder {
+    public Object objField;
+    private Object val;
+    private ClassLoader customLoader;
+
+    public ValueHolder(Object val) {
+      this.val = val;
+    }
+
+    public Object getVal() {
+      return val;
+    }
+
+    public void setVal(Object val) {
+      this.val = val;
+    }
+
+    public ClassLoader getCustomLoader() {
+      return customLoader;
+    }
+
+    public void setCustomLoader(ClassLoader customLoader) {
+      this.customLoader = customLoader;
+    }
+  }
+
+  /**
+   * Test helper with a typed ClassLoader constructor for cache priming tests.
+   */
+  public static final class LoaderHolder {
+    private final ClassLoader loader;
+
+    public LoaderHolder(ClassLoader loader) {
+      this.loader = loader;
+    }
+
+    public ClassLoader getLoader() {
+      return loader;
+    }
+  }
+
+  /**
+   * Test helper exposing duck-typed {@code set(String, Object)} for cache priming tests.
+   */
+  public static final class CustomDuck {
+    private final Map<String, Object> values = new HashMap<>();
+
+    public Object get(String key) {
+      return values.get(key);
+    }
+
+    public void set(String key, Object value) {
+      values.put(key, value);
+    }
+  }
+
+  /**
+   * Test helper implementing {@link InvocationHandler} outside {@code java.lang.reflect}.
+   */
+  public static final class CustomInvocationHandler implements InvocationHandler {
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) {
+      return null;
+    }
+  }
+
+  /**
+   * Test helper extending {@link MutableCallSite} outside {@code java.lang.invoke}.
+   */
+  public static final class CustomCallSite extends MutableCallSite {
+    public CustomCallSite() {
+      super(MethodHandles.empty(MethodType.methodType(void.class)));
+    }
+  }
+
+  /**
+   * Test helper extending {@link SwitchPoint} outside {@code java.lang.invoke}.
+   */
+  public static final class CustomSwitchPoint extends SwitchPoint {
+  }
+
+  private static void assertCompiledPermissionDenied(EL compiled, ELContext ctx, String expr)
+      throws ELException {
+    try {
+      compiled.execute(ctx);
+      Assert.fail("Expected ELPermissionException for cached expression: " + expr);
+    } catch (ELPermissionException expected) {
+      Assert.assertNotNull(expected.getMessage());
     }
   }
 

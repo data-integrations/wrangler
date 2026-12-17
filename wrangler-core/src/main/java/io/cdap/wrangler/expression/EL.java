@@ -36,7 +36,9 @@ import org.apache.commons.jexl3.JexlEngine;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlInfo;
 import org.apache.commons.jexl3.JexlScript;
+import org.apache.commons.jexl3.JxltEngine;
 import org.apache.commons.jexl3.introspection.JexlSandbox;
+import org.apache.commons.jexl3.introspection.JexlUberspect;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.lang3.StringEscapeUtils;
 import org.apache.commons.logging.Log;
@@ -57,6 +59,9 @@ import javax.annotation.Nullable;
 public final class EL {
 
   private static volatile boolean used;
+
+  private static final JexlUberspect BASE_UBERSPECT =
+      new JexlBuilder().logger(new NullLogger()).create().getUberspect();
 
   /**
    * Options applied to every script compiled by this class, scoped to the thread that
@@ -130,9 +135,7 @@ public final class EL {
     used = true;
     CompileOptions options = COMPILE_OPTIONS.get();
     boolean allowlistEnabled = options.isAllowlistEnabled();
-    JexlSandbox sandbox = createSandbox(options.getJexlAllowlist(), allowlistEnabled);
-    JexlEngine engine = new JexlBuilder()
-      .sandbox(sandbox)
+    JexlEngine engine = createJexlBuilder(options.getJexlAllowlist(), allowlistEnabled)
       .namespaces(registration.functions())
       .silent(false)
       .cache(1024)
@@ -208,16 +211,24 @@ public final class EL {
    */
   public static void checkJexlPermissionViolation(
       JexlException e, String expression, boolean allowlistEnabled) {
-    if (isJexlPermissionViolation(e, allowlistEnabled)) {
-      String blockedErrorDetail = getBlockedDetail(e).map(detail -> " " + detail).orElse("");
+    JexlException violation = unwrapJxltException(e);
+    if (isJexlPermissionViolation(violation, allowlistEnabled)) {
+      String blockedErrorDetail = getBlockedDetail(violation).map(detail -> " " + detail).orElse("");
       throw new ELPermissionException(
           String.format(
               "%s%s Make sure the JEXL transformation is valid and uses only allowlisted classes, "
                   + "methods, and properties.",
-              formatBaseErrorMessage(e, expression),
+              formatBaseErrorMessage(violation, expression),
               blockedErrorDetail),
-          e);
+          violation);
     }
+  }
+
+  private static JexlException unwrapJxltException(JexlException e) {
+    while (e instanceof JxltEngine.Exception && e.getCause() instanceof JexlException) {
+      e = (JexlException) e.getCause();
+    }
+    return e;
   }
 
   private static Optional<String> getBlockedDetail(JexlException e) {
@@ -251,7 +262,28 @@ public final class EL {
 
   private static boolean isJexlPermissionViolation(JexlException e, boolean allowlistEnabled) {
     return allowlistEnabled
+        && e != null
+        && e.getCause() == null
         && (e instanceof JexlException.Method || e instanceof JexlException.Property);
+  }
+
+  /**
+   * Creates a {@link JexlBuilder} configured with the JEXL allowlist sandbox and hardened
+   * uberspect when allowlisting is enabled.
+   *
+   * @param allowlist        the allowlist rules; when {@code null} or empty with
+   *                         {@code allowlistEnabled == true}, all classes, methods, and properties
+   *                         are blocked
+   * @param allowlistEnabled whether the JEXL allowlist sandbox is enabled
+   * @return a configured {@link JexlBuilder}
+   */
+  public static JexlBuilder createJexlBuilder(
+      @Nullable List<JexlAllowlist> allowlist, boolean allowlistEnabled) {
+    JexlBuilder builder = new JexlBuilder();
+    if (allowlistEnabled) {
+      builder.uberspect(new SandboxedJexlUberspect(BASE_UBERSPECT, createSandbox(allowlist)));
+    }
+    return builder;
   }
 
   /**
@@ -260,12 +292,7 @@ public final class EL {
    * @param allowlist       the allowlist
    * @return the sandbox
    */
-  public static JexlSandbox createSandbox(
-      @Nullable List<JexlAllowlist> allowlist, boolean allowlistEnabled) {
-    if (!allowlistEnabled) {
-      return null;
-    }
-
+  private static JexlSandbox createSandbox(@Nullable List<JexlAllowlist> allowlist) {
     JexlSandbox sandbox = new JexlSandbox(false);
     if (allowlist != null && !allowlist.isEmpty()) {
       allowlist.forEach(rule -> applyAllowlistRule(sandbox, rule));
