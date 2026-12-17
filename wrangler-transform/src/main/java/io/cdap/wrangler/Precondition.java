@@ -22,13 +22,11 @@ import io.cdap.wrangler.expression.CompileOptions;
 import io.cdap.wrangler.expression.EL;
 import io.cdap.wrangler.expression.ELPermissionException;
 import io.cdap.wrangler.parser.NoOpDirectiveContext;
-import org.apache.commons.jexl3.JexlBuilder;
 import org.apache.commons.jexl3.JexlContext;
 import org.apache.commons.jexl3.JexlEngine;
 import org.apache.commons.jexl3.JexlException;
 import org.apache.commons.jexl3.JexlScript;
 import org.apache.commons.jexl3.MapContext;
-import org.apache.commons.jexl3.introspection.JexlSandbox;
 
 import java.util.Objects;
 
@@ -65,9 +63,7 @@ public class Precondition {
     this.condition = condition;
     CompileOptions options = CompileOptions.fromContext(context);
     this.allowlistEnabled = options.isAllowlistEnabled();
-    JexlSandbox sandbox = EL.createSandbox(options.getJexlAllowlist(), allowlistEnabled);
-    JexlEngine engine = new JexlBuilder()
-      .sandbox(sandbox)
+    JexlEngine engine = EL.createJexlBuilder(options.getJexlAllowlist(), allowlistEnabled)
       .silent(false)
       .strict(true)
       .create();
