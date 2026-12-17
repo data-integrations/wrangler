@@ -48,15 +48,19 @@ import org.apache.commons.lang3.StringEscapeUtils;
 import org.apache.commons.logging.Log;
 
 import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -71,8 +75,8 @@ public final class EL {
   private static volatile boolean used;
 
   private static final Log NULL_LOGGER = new NullLogger();
-  private static final JexlUberspect SANDBOXED_UBERSPECT =
-      new SandboxedJexlUberspect(new JexlBuilder().logger(NULL_LOGGER).create().getUberspect());
+  private static final JexlUberspect BASE_UBERSPECT =
+      new JexlBuilder().logger(NULL_LOGGER).create().getUberspect();
 
   /**
    * Class names that are never allowed to be registered in the JEXL sandbox.
@@ -92,12 +96,20 @@ public final class EL {
           "newInstance", "wait", "notify", "notifyAll")));
 
   /**
-   * Reflection-related property names that are blocked on non-map targets and on POJO property
-   * lookups when the JEXL allowlist sandbox is enabled.
+   * Reflection-related property names matched case-insensitively (using {@link Locale#ROOT})
+   * that are blocked on non-map targets and on POJO property lookups when the JEXL allowlist
+   * sandbox is enabled.
    */
-  private static final Set<String> BLOCKED_PROPERTIES = Collections.unmodifiableSet(
+  private static final Set<String> BLOCKED_LOWERCASE_PROPERTIES = Collections.unmodifiableSet(
       new HashSet<>(Arrays.asList(
-          "class", "classLoader", "contextClassLoader", "declaringClass", "TYPE")));
+          "class", "classloader", "contextclassloader", "declaringclass")));
+
+  /**
+   * Exact-case reflection-related property names blocked on non-map targets and on POJO property
+   * lookups. Kept case-sensitive so legitimate properties like {@code map.type} continue to work.
+   */
+  private static final Set<String> BLOCKED_EXACT_PROPERTIES = Collections.unmodifiableSet(
+      Collections.singleton("TYPE"));
 
   /**
    * Options applied to every script compiled by this class, scoped to the thread that
@@ -305,8 +317,8 @@ public final class EL {
       @Nullable List<JexlAllowlist> allowlist, boolean allowlistEnabled) {
     JexlBuilder builder = new JexlBuilder();
     if (allowlistEnabled) {
-      builder.sandbox(createSandbox(allowlist, true));
-      builder.uberspect(SANDBOXED_UBERSPECT);
+      JexlSandbox sandbox = createSandbox(allowlist, true);
+      builder.uberspect(new SandboxedJexlUberspect(BASE_UBERSPECT, sandbox));
     }
     return builder;
   }
@@ -358,6 +370,16 @@ public final class EL {
       }
     }
 
+    List<String> filteredProperties = Collections.emptyList();
+    if (!allowAllProperties && !blockAllProperties) {
+      filteredProperties = rule.getProperties().stream()
+          .filter(property -> !isBlockedPropertyName(property))
+          .collect(Collectors.toList());
+      if (filteredProperties.isEmpty()) {
+        blockAllProperties = true;
+      }
+    }
+
     // For properties: allowlist (true) when allowAllProperties or explicit list;
     // blocklist (false) with an empty set blocks all properties when blockAllProperties.
     boolean propertyWhite = !blockAllProperties;
@@ -378,11 +400,19 @@ public final class EL {
     }
 
     if (!allowAllProperties && !blockAllProperties) {
-      rule.getProperties().forEach(property -> {
+      filteredProperties.forEach(property -> {
         permissions.read(property);
         permissions.write(property);
       });
     }
+  }
+
+  private static boolean isBlockedPropertyName(@Nullable String property) {
+    if (property == null) {
+      return false;
+    }
+    return BLOCKED_EXACT_PROPERTIES.contains(property)
+        || BLOCKED_LOWERCASE_PROPERTIES.contains(property.toLowerCase(Locale.ROOT));
   }
 
   private EL(JexlScript script, Set<String> variables, boolean allowlistEnabled) {
@@ -544,20 +574,49 @@ public final class EL {
   }
 
   /**
-   * Hardened {@link JexlUberspect} wrapper that blocks {@code Object.getClass()}, reflection-related
-   * property access (such as {@code .class} and {@code .TYPE}), {@link Class} reflection methods on
-   * allowlisted classes and registered function namespaces, and methods returning {@link Class},
-   * {@link ClassLoader}, or reflection/invoke handles.
+   * Hardened {@link JexlUberspect} wrapper that enforces the {@link JexlSandbox} directly (avoiding
+   * JEXL 3.1 {@code SandboxUberspect} index stringification), permits safe numeric indexing on
+   * non-reflection arrays, blocks {@code Object.getClass()}, reflection-related property access (such
+   * as {@code .class}, {@code .Class}, and {@code .TYPE}), {@link Class} reflection methods on
+   * allowlisted classes and registered function namespaces, and getters/fields/methods returning
+   * {@link Class}, {@link ClassLoader}, or reflection/invoke handles.
    */
   private static final class SandboxedJexlUberspect implements JexlUberspect {
     private static final List<PropertyResolver> MAP_ONLY_RESOLVER =
         Collections.singletonList(JexlResolver.MAP);
+    private static final List<PropertyResolver> LIST_ONLY_RESOLVER =
+        Collections.singletonList(JexlResolver.LIST);
+    private static final String NULL_PROPERTY = "<null>";
     private static final Method[] CLASS_PUBLIC_METHODS = Class.class.getMethods();
+    private static final ClassValue<List<Method>> STATIC_METHODS_CACHE =
+        new ClassValue<List<Method>>() {
+          @Override
+          protected List<Method> computeValue(Class<?> type) {
+            List<Method> methods = new ArrayList<>();
+            for (Method m : type.getMethods()) {
+              if (Modifier.isStatic(m.getModifiers())
+                  && m.getDeclaringClass() != Class.class
+                  && m.getDeclaringClass() != Object.class) {
+                methods.add(m);
+              }
+            }
+            return Collections.unmodifiableList(methods);
+          }
+        };
+    private static final ClassValue<PropertySafetyMetadata> PROPERTY_SAFETY_CACHE =
+        new ClassValue<PropertySafetyMetadata>() {
+          @Override
+          protected PropertySafetyMetadata computeValue(Class<?> type) {
+            return computePropertySafetyMetadata(type);
+          }
+        };
 
     private final JexlUberspect delegate;
+    private final JexlSandbox sandbox;
 
-    private SandboxedJexlUberspect(JexlUberspect delegate) {
+    private SandboxedJexlUberspect(JexlUberspect delegate, JexlSandbox sandbox) {
       this.delegate = delegate;
+      this.sandbox = sandbox.copy();
     }
 
     @Override
@@ -572,7 +631,19 @@ public final class EL {
 
     @Override
     public JexlMethod getConstructor(Object ctorHandle, Object... args) {
-      JexlMethod ctor = delegate.getConstructor(ctorHandle, args);
+      String className;
+      if (ctorHandle instanceof Class<?>) {
+        className = ((Class<?>) ctorHandle).getName();
+      } else if (ctorHandle != null) {
+        className = ctorHandle.toString();
+      } else {
+        return null;
+      }
+      if (DISALLOWED_SANDBOX_CLASSES.contains(className)
+          || sandbox.execute(className, "") == null) {
+        return null;
+      }
+      JexlMethod ctor = delegate.getConstructor(className, args);
       if (ctor != null && isDisallowedReturnType(ctor.getReturnType())) {
         return null;
       }
@@ -590,7 +661,16 @@ public final class EL {
               || hasPublicClassMethod(method, argCount))) {
         return null;
       }
-      JexlMethod jexlMethod = delegate.getMethod(obj, method, args);
+      Class<?> targetType = obj instanceof Class<?> ? (Class<?>) obj : obj.getClass();
+      String className = targetType.getName();
+      if (DISALLOWED_SANDBOX_CLASSES.contains(className) || isDisallowedReturnType(targetType)) {
+        return null;
+      }
+      String actual = sandbox.execute(className, method);
+      if (actual == null || BLOCKED_METHODS.contains(actual)) {
+        return null;
+      }
+      JexlMethod jexlMethod = delegate.getMethod(obj, actual, args);
       if (jexlMethod != null && isDisallowedReturnType(jexlMethod.getReturnType())) {
         return null;
       }
@@ -609,16 +689,42 @@ public final class EL {
 
     @Override
     public JexlPropertyGet getPropertyGet(List<PropertyResolver> resolvers, Object obj, Object identifier) {
-      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader) {
+      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader
+          || isDisallowedReturnType(obj.getClass())) {
         return null;
       }
-      if (identifier != null && BLOCKED_PROPERTIES.contains(identifier.toString())) {
-        if (isMapKeyAccess(resolvers, obj)) {
+      if (obj.getClass().isArray()) {
+        return isSafeArrayIndexAccess(identifier, resolvers)
+            ? delegate.getPropertyGet(LIST_ONLY_RESOLVER, obj, identifier)
+            : null;
+      }
+      if (identifier == null) {
+        if (isMapKeyAccess(resolvers, obj)
+            && sandbox.read(obj.getClass().getName(), NULL_PROPERTY) != null) {
+          return delegate.getPropertyGet(MAP_ONLY_RESOLVER, obj, null);
+        }
+        return null;
+      }
+      String property = identifier.toString();
+      if (isBlockedPropertyName(property)) {
+        if (isMapKeyAccess(resolvers, obj)
+            && sandbox.read(obj.getClass().getName(), property) != null) {
           return delegate.getPropertyGet(MAP_ONLY_RESOLVER, obj, identifier);
         }
         return null;
       }
-      return delegate.getPropertyGet(resolvers, obj, identifier);
+      String actual = sandbox.read(obj.getClass().getName(), property);
+      if (actual == null || isBlockedPropertyName(actual)) {
+        return null;
+      }
+      Object resolvedIdentifier = actual.equals(property) ? identifier : actual;
+      if (isMapKeyAccess(resolvers, obj)) {
+        return delegate.getPropertyGet(MAP_ONLY_RESOLVER, obj, resolvedIdentifier);
+      }
+      if (PROPERTY_SAFETY_CACHE.get(obj.getClass()).isDisallowedGet(actual)) {
+        return null;
+      }
+      return delegate.getPropertyGet(resolvers, obj, resolvedIdentifier);
     }
 
     @Override
@@ -629,20 +735,58 @@ public final class EL {
     @Override
     public JexlPropertySet getPropertySet(
         List<PropertyResolver> resolvers, Object obj, Object identifier, Object arg) {
-      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader) {
+      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader
+          || isDisallowedReturnType(obj.getClass()) || isDisallowedValue(arg)) {
         return null;
       }
-      if (identifier != null && BLOCKED_PROPERTIES.contains(identifier.toString())) {
-        if (isMapKeyAccess(resolvers, obj)) {
+      if (obj.getClass().isArray()) {
+        return isSafeArrayIndexAccess(identifier, resolvers)
+            ? delegate.getPropertySet(LIST_ONLY_RESOLVER, obj, identifier, arg)
+            : null;
+      }
+      if (identifier == null) {
+        if (isMapKeyAccess(resolvers, obj)
+            && sandbox.write(obj.getClass().getName(), NULL_PROPERTY) != null) {
+          return delegate.getPropertySet(MAP_ONLY_RESOLVER, obj, null, arg);
+        }
+        return null;
+      }
+      String property = identifier.toString();
+      if (isBlockedPropertyName(property)) {
+        if (isMapKeyAccess(resolvers, obj)
+            && sandbox.write(obj.getClass().getName(), property) != null) {
           return delegate.getPropertySet(MAP_ONLY_RESOLVER, obj, identifier, arg);
         }
         return null;
       }
-      return delegate.getPropertySet(resolvers, obj, identifier, arg);
+      String actual = sandbox.write(obj.getClass().getName(), property);
+      if (actual == null || isBlockedPropertyName(actual)) {
+        return null;
+      }
+      Object resolvedIdentifier = actual.equals(property) ? identifier : actual;
+      if (isMapKeyAccess(resolvers, obj)) {
+        return delegate.getPropertySet(MAP_ONLY_RESOLVER, obj, resolvedIdentifier, arg);
+      }
+      if (PROPERTY_SAFETY_CACHE.get(obj.getClass()).isDisallowedSet(actual)) {
+        return null;
+      }
+      return delegate.getPropertySet(resolvers, obj, resolvedIdentifier, arg);
     }
 
     @Override
     public Iterator<?> getIterator(Object obj) {
+      if (obj == null || obj instanceof Class<?> || obj instanceof ClassLoader
+          || isDisallowedReturnType(obj.getClass())) {
+        return null;
+      }
+      if (!(obj instanceof Iterator<?>
+          || obj instanceof Map<?, ?>
+          || obj instanceof Enumeration<?>
+          || obj instanceof Iterable<?>
+          || obj.getClass().isArray())
+          && sandbox.execute(obj.getClass().getName(), "iterator") == null) {
+        return null;
+      }
       return delegate.getIterator(obj);
     }
 
@@ -651,10 +795,20 @@ public final class EL {
       return delegate.getArithmetic(arithmetic);
     }
 
+    private static boolean isSafeArrayIndexAccess(
+        @Nullable Object identifier, @Nullable List<PropertyResolver> resolvers) {
+      return identifier instanceof Number
+          && (resolvers == null || resolvers.contains(JexlResolver.LIST));
+    }
+
     private static boolean isMapKeyAccess(@Nullable List<PropertyResolver> resolvers, Object obj) {
       return obj instanceof Map<?, ?>
           && (resolvers == null
               || (!resolvers.isEmpty() && resolvers.get(0) == JexlResolver.MAP));
+    }
+
+    private static boolean isDisallowedValue(@Nullable Object value) {
+      return value != null && isDisallowedReturnType(value.getClass());
     }
 
     private static boolean isDisallowedReturnType(@Nullable Class<?> returnType) {
@@ -679,12 +833,8 @@ public final class EL {
       if (clazz == null || clazz == Class.class || clazz == Object.class) {
         return false;
       }
-      for (Method m : clazz.getMethods()) {
-        if (m.getName().equals(methodName)
-            && Modifier.isStatic(m.getModifiers())
-            && m.getDeclaringClass() != Class.class
-            && m.getDeclaringClass() != Object.class
-            && matchesArgCount(m, argCount)) {
+      for (Method m : STATIC_METHODS_CACHE.get(clazz)) {
+        if (m.getName().equals(methodName) && matchesArgCount(m, argCount)) {
           return true;
         }
       }
@@ -704,6 +854,80 @@ public final class EL {
       return method.isVarArgs()
           ? argCount >= method.getParameterCount() - 1
           : method.getParameterCount() == argCount;
+    }
+
+    private static PropertySafetyMetadata computePropertySafetyMetadata(Class<?> type) {
+      Set<String> disallowedGet = new HashSet<>();
+      Set<String> disallowedSet = new HashSet<>();
+      boolean hasDisallowedDuckGet = false;
+      boolean hasDisallowedDuckSet = false;
+
+      for (Method m : type.getMethods()) {
+        String name = m.getName();
+        int paramCount = m.getParameterCount();
+        if (name.startsWith("get") && name.length() > 3 && paramCount <= 1
+            && isDisallowedReturnType(m.getReturnType())) {
+          addCapitalizationVariants(disallowedGet, name.substring(3));
+        } else if ("get".equals(name) && paramCount == 1
+            && isDisallowedReturnType(m.getReturnType())) {
+          hasDisallowedDuckGet = true;
+        } else if (name.startsWith("set") && name.length() > 3
+            && (paramCount == 1 || paramCount == 2)) {
+          Class<?> valueType = m.getParameterTypes()[paramCount - 1];
+          if (isDisallowedReturnType(valueType)) {
+            addCapitalizationVariants(disallowedSet, name.substring(3));
+          }
+        } else if ("set".equals(name) && paramCount == 2
+            && isDisallowedReturnType(m.getParameterTypes()[1])) {
+          hasDisallowedDuckSet = true;
+        }
+      }
+
+      for (Field f : type.getFields()) {
+        if (isDisallowedReturnType(f.getType())) {
+          disallowedGet.add(f.getName());
+          disallowedSet.add(f.getName());
+        }
+      }
+
+      return new PropertySafetyMetadata(
+          Collections.unmodifiableSet(disallowedGet),
+          Collections.unmodifiableSet(disallowedSet),
+          hasDisallowedDuckGet,
+          hasDisallowedDuckSet);
+    }
+
+    private static void addCapitalizationVariants(Set<String> target, String suffix) {
+      char first = suffix.charAt(0);
+      String rest = suffix.substring(1);
+      target.add(Character.toLowerCase(first) + rest);
+      target.add(Character.toUpperCase(first) + rest);
+    }
+
+    private static final class PropertySafetyMetadata {
+      private final Set<String> disallowedGetProperties;
+      private final Set<String> disallowedSetProperties;
+      private final boolean hasDisallowedDuckGet;
+      private final boolean hasDisallowedDuckSet;
+
+      private PropertySafetyMetadata(
+          Set<String> disallowedGetProperties,
+          Set<String> disallowedSetProperties,
+          boolean hasDisallowedDuckGet,
+          boolean hasDisallowedDuckSet) {
+        this.disallowedGetProperties = disallowedGetProperties;
+        this.disallowedSetProperties = disallowedSetProperties;
+        this.hasDisallowedDuckGet = hasDisallowedDuckGet;
+        this.hasDisallowedDuckSet = hasDisallowedDuckSet;
+      }
+
+      private boolean isDisallowedGet(String property) {
+        return hasDisallowedDuckGet || disallowedGetProperties.contains(property);
+      }
+
+      private boolean isDisallowedSet(String property) {
+        return hasDisallowedDuckSet || disallowedSetProperties.contains(property);
+      }
     }
   }
 }

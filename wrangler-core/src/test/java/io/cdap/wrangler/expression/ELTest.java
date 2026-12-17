@@ -347,7 +347,9 @@ public class ELTest {
           .add("cls", Class.class)
           .add("strCls", String.class)
           .add("objCls", Object.class)
-          .add("loader", ELTest.class.getClassLoader());
+          .add("loader", ELTest.class.getClassLoader())
+          .add("classArr", new Class<?>[] {String.class})
+          .add("loaderArr", new ClassLoader[] {ELTest.class.getClassLoader()});
 
       List<String> blockedMethodExpressions = Arrays.asList(
           "''.getClass()",
@@ -380,22 +382,54 @@ public class ELTest {
 
       List<String> blockedPropertyExpressions = Arrays.asList(
           "''.class",
+          "''.Class",
           "s.class",
+          "s.Class",
           "s['class']",
+          "s['Class']",
+          "s['CLASS']",
           "''['cl' + 'ass']",
+          "''['CL' + 'ASS']",
+          "s.classLoader",
+          "s.ClassLoader",
+          "s.contextClassLoader",
+          "s.ContextClassLoader",
+          "s.declaringClass",
+          "s.DeclaringClass",
           "{ : }.class",
+          "{ : }.Class",
           "{'a': 1}.class",
+          "{'a': 1}.Class",
+          "{'Class': 'economy'}.Class",
           "{ : }.class.forName('java.lang.Runtime')",
           "(1).TYPE",
           "true.TYPE",
           "(1)['TYPE']",
           "s.class = null",
+          "s.Class = null",
           "s['class'] = null",
+          "s['Class'] = null",
           "strCls.classLoader",
-          "strCls['classLoader'] = null"
+          "strCls['classLoader'] = null",
+          "s.split(' ').class",
+          "s.split(' ').Class",
+          "s.split(' ').length",
+          "classArr[0]",
+          "loaderArr[0]",
+          "s.split(' ')[0] = cls"
       );
       for (String expr : blockedPropertyExpressions) {
         assertPermissionMessage(expr, ctx, "Property '");
+      }
+
+      List<String> blockedArrayMethods = Arrays.asList(
+          "s.split(' ').getClass()",
+          "s.split(' ').clone()",
+          "s.split(' ').toString()",
+          "s.split(' ').subList(0, 1)"
+      );
+      for (String expr : blockedArrayMethods) {
+        assertPermissionMessage(expr, ctx, "Method or class '");
       }
     } finally {
       EL.reset();
@@ -416,7 +450,11 @@ public class ELTest {
         new JexlAllowlist(Integer.class.getName(),
             Collections.singletonList("getClass"), Collections.emptyList()),
         new JexlAllowlist(ReflectionReturningBean.class.getName(),
-            Collections.singletonList("*"), Collections.singletonList("*")));
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(DuckReflectionBean.class.getName(),
+            Collections.singletonList("*"), Collections.singletonList("*")),
+        new JexlAllowlist(StringBuilder.class.getName(),
+            Collections.singletonList("*"), Arrays.asList("class", "Class")));
     DirectiveConfig config =
         new DirectiveConfig(null, null, new JexlConfiguration(true, customAllowlist));
     EL.initialize(new ConfigDirectiveContext(config, true));
@@ -424,14 +462,18 @@ public class ELTest {
       ELContext ctx = new ELContext()
           .add("s", "hello")
           .add("n", 42)
+          .add("sb", new StringBuilder("hi"))
           .add("cls", Class.class)
           .add("loader", ELTest.class.getClassLoader())
-          .add("bean", new ReflectionReturningBean());
+          .add("bean", new ReflectionReturningBean())
+          .add("duck", new DuckReflectionBean());
 
       Assert.assertEquals(5, EL.compile("s.length()").execute(ctx).getObject());
       assertPermissionMessage("s.getClass()", ctx, "Method or class 'getClass' is not allowlisted.");
-      // Explicit rule containing only blocked methods must block all methods, not allow all.
+      // Explicit rule containing only blocked methods/properties must block all, not allow all.
       assertPermissionMessage("n.toString()", ctx, "Method or class 'toString' is not allowlisted.");
+      assertPermissionMessage("sb.Class", ctx, "Property 'Class' is not allowlisted.");
+      assertPermissionMessage("sb.capacity", ctx, "Property 'capacity' is not allowlisted.");
       assertPermissionMessage("cls.forName('java.lang.Runtime')", ctx,
           "Method or class 'forName' is not allowlisted.");
       assertPermissionMessage("loader.loadClass('java.lang.Runtime')", ctx,
@@ -442,26 +484,78 @@ public class ELTest {
           "Method or class 'customLoader' is not allowlisted.");
       assertPermissionMessage("bean.targetTypes()", ctx,
           "Method or class 'targetTypes' is not allowlisted.");
+      assertPermissionMessage("bean.targetType", ctx, "Property 'targetType' is not allowlisted.");
+      assertPermissionMessage("bean.TargetType", ctx, "Property 'TargetType' is not allowlisted.");
+      assertPermissionMessage("bean['targetType']", ctx, "Property 'targetType' is not allowlisted.");
+      assertPermissionMessage("bean.customLoader", ctx, "Property 'customLoader' is not allowlisted.");
+      assertPermissionMessage("bean.targetTypes", ctx, "Property 'targetTypes' is not allowlisted.");
+      assertPermissionMessage("bean.targetTypeField", ctx,
+          "Property 'targetTypeField' is not allowlisted.");
+      assertPermissionMessage("bean.settableTargetType = null", ctx,
+          "Property 'settableTargetType' is not allowlisted.");
+      assertPermissionMessage("duck.anything", ctx, "Property 'anything' is not allowlisted.");
     } finally {
       EL.reset();
     }
   }
 
   @Test
-  public void testDefaultAllowlistPreservesSafeOperationsAndMapClassKey() throws Exception {
+  public void testDefaultAllowlistPreservesSafeOperationsAndArrayIndexing() throws Exception {
     DirectiveConfig config =
         new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
     EL.initialize(new ConfigDirectiveContext(config, true));
     try {
       Assert.assertEquals("economy",
           EL.compile("{'class': 'economy'}['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("economy",
+          EL.compile("{'Class': 'economy'}['Class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("json",
+          EL.compile("{'type': 'json'}.type").execute(new ELContext()).getObject());
+      Assert.assertEquals("json",
+          EL.compile("{'type': 'json'}['type']").execute(new ELContext()).getObject());
       Assert.assertNull(
           EL.compile("{'a': 1}['class']").execute(new ELContext()).getObject());
       Assert.assertEquals("first",
           EL.compile("var m = {'a': 1}; m['class'] = 'first'; m['class']").execute(new ELContext()).getObject());
+      Assert.assertEquals("first",
+          EL.compile("var m = {'a': 1}; m['Class'] = 'first'; m['Class']").execute(new ELContext()).getObject());
       Assert.assertNull(
           EL.compile("var lookup = {'Closed Lost': 0.0d}; lookup[StageName];")
               .execute(new ELContext().add("StageName", "Open")).getObject());
+      Assert.assertNull(
+          EL.compile("var lookup = {'Closed Lost': 0.0d}; lookup[StageName];")
+              .execute(new ELContext().add("StageName", null)).getObject());
+      Assert.assertEquals("hello",
+          EL.compile("text.split(' ')[0]")
+              .execute(new ELContext().add("text", "hello world")).getObject());
+      Assert.assertEquals(2,
+          EL.compile("text.split(' ').size()")
+              .execute(new ELContext().add("text", "hello world")).getObject());
+      Assert.assertEquals("world",
+          EL.compile("var idx = 1; text.split(' ')[idx]")
+              .execute(new ELContext().add("text", "hello world")).getObject());
+      Assert.assertEquals("hello",
+          EL.compile("string:split(text, ' ')[0]")
+              .execute(new ELContext().add("text", "hello world")).getObject());
+      Assert.assertEquals((byte) 'a',
+          EL.compile("bytes[0]")
+              .execute(new ELContext().add("bytes", Bytes.toBytes("abc"))).getObject());
+      Assert.assertEquals(1,
+          EL.compile("[1, 2, 3][0]").execute(new ELContext()).getObject());
+      Assert.assertEquals("b",
+          EL.compile("['a', 'b'][1]").execute(new ELContext()).getObject());
+      Assert.assertEquals("c",
+          EL.compile("[['a', 'b'], ['c', 'd']][1][0]").execute(new ELContext()).getObject());
+      Assert.assertEquals("x",
+          EL.compile("list[0]")
+              .execute(new ELContext().add("list", new ArrayList<>(Collections.singletonList("x")))).getObject());
+      Assert.assertEquals("z",
+          EL.compile("var a = ['x', 'y']; a[0] = 'z'; a[0]").execute(new ELContext()).getObject());
+      Assert.assertEquals("zero",
+          EL.compile("{0: 'zero'}[0]").execute(new ELContext()).getObject());
+      Assert.assertEquals("helloworld",
+          EL.compile("var out = ''; for (var part : text.split(' ')) { out = out + part; } out")
+              .execute(new ELContext().add("text", "hello world")).getObject());
       Assert.assertEquals("[a, b]",
           EL.compile("arrays:toString(arr)")
               .execute(new ELContext().add("arr", new Object[] {"a", "b"})).getObject());
@@ -479,10 +573,16 @@ public class ELTest {
   }
 
   /**
-   * Test helper exposing methods that return reflection and classloader types.
+   * Test helper exposing methods, getters, setters, and fields with reflection and classloader types.
    */
   public static final class ReflectionReturningBean {
+    public final Class<?> targetTypeField = String.class;
+
     public Class<?> targetType() {
+      return String.class;
+    }
+
+    public Class<?> getTargetType() {
       return String.class;
     }
 
@@ -490,8 +590,29 @@ public class ELTest {
       return new URLClassLoader(new URL[0]);
     }
 
+    public URLClassLoader getCustomLoader() {
+      return new URLClassLoader(new URL[0]);
+    }
+
     public Class<?>[] targetTypes() {
       return new Class<?>[] {String.class};
+    }
+
+    public Class<?>[] getTargetTypes() {
+      return new Class<?>[] {String.class};
+    }
+
+    public void setSettableTargetType(Class<?> targetType) {
+      // No-op for testing blocked property setter discovery.
+    }
+  }
+
+  /**
+   * Test helper exposing a duck-typed getter returning {@link Class}.
+   */
+  public static final class DuckReflectionBean {
+    public Class<?> get(String name) {
+      return String.class;
     }
   }
 

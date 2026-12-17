@@ -75,6 +75,8 @@ public class PreconditionTest {
     Assert.assertTrue(new Precondition("b.startsWith(\"he\") && a == 1", context).apply(row));
     Assert.assertFalse(new Precondition("b.startsWith(\"world\")", context).apply(row));
     Assert.assertTrue(new Precondition("c == null", context).apply(row));
+    Assert.assertTrue(new Precondition("b.split('l')[0] == 'he'", context).apply(row));
+    Assert.assertTrue(new Precondition("['x', 'y'][1] == 'y'", context).apply(row));
   }
 
   @Test
@@ -105,7 +107,16 @@ public class PreconditionTest {
         new Precondition("''.class != null", context),
         row, JexlException.Property.class);
     assertPermissionDenied(
+        new Precondition("''.Class != null", context),
+        row, JexlException.Property.class);
+    assertPermissionDenied(
         new Precondition("body.class != null", context),
+        row, JexlException.Property.class);
+    assertPermissionDenied(
+        new Precondition("body.Class != null", context),
+        row, JexlException.Property.class);
+    assertPermissionDenied(
+        new Precondition("body['Class'] != null", context),
         row, JexlException.Property.class);
     assertPermissionDenied(
         new Precondition("(1).TYPE != null", context),
@@ -228,7 +239,8 @@ public class PreconditionTest {
     for (String exploit : ImmutableList.of(
         "body.getClass().forName(\"java.lang.Runtime\").getMethod(\"getRuntime\").invoke(null) != null",
         "''.getClass().forName('java.lang.Runtime') != null",
-        "''.class != null")) {
+        "''.class != null",
+        "''.Class != null")) {
       for (String onError : ImmutableList.of("fail-pipeline", "skip-error", "send-to-error-port")) {
         Wrangler wrangler = createAndInitWrangler(
             exploit, onError, /* allowlistConfigEnabled= */ true, /* featureFlagEnabled= */ true);
