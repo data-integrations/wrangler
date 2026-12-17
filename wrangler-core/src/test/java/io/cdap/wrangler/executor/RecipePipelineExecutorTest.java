@@ -159,6 +159,45 @@ public class RecipePipelineExecutorTest {
   }
 
   @Test
+  public void testCapitalizedClassPropertyFailsOnFirstRowWithDefaultAllowlist() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    DirectiveContext directiveContext = new ConfigDirectiveContext(config, true);
+    RecipePipeline<Row, StructuredRecord, ErrorRecord> pipeline =
+        TestingRig.execute(
+            new String[] {"set-column :out exp:{ ''.Class }"},
+            directiveContext);
+    try {
+      pipeline.execute(Arrays.asList(new Row("a", "val1"), new Row("a", "val2")));
+      Assert.fail("Expected RecipeException when capitalized .Class property access occurs");
+    } catch (RecipeException e) {
+      Assert.assertEquals(0, e.getRowIndex());
+      Assert.assertEquals(1, e.getDirectiveIndex());
+      Assert.assertTrue(e.getCause() instanceof ELPermissionException);
+      Assert.assertTrue(
+          e.getMessage(),
+          e.getMessage().contains("Property 'Class' is not allowlisted."));
+      Assert.assertTrue(pipeline.errors().isEmpty());
+    }
+  }
+
+  @Test
+  public void testSplitAndArrayIndexingSucceedsWithDefaultAllowlist() throws Exception {
+    DirectiveConfig config =
+        new DirectiveConfig(null, null, new JexlConfiguration(true, DefaultJexlAllowlist.get()));
+    DirectiveContext directiveContext = new ConfigDirectiveContext(config, true);
+    RecipePipeline<Row, StructuredRecord, ErrorRecord> pipeline =
+        TestingRig.execute(
+            new String[] {"set-column :first exp:{ text.split(' ')[0] }"},
+            directiveContext);
+    List<Row> results =
+        pipeline.execute(Arrays.asList(new Row("text", "alpha beta"), new Row("text", "gamma delta")));
+    Assert.assertEquals(2, results.size());
+    Assert.assertEquals("alpha", results.get(0).getValue("first"));
+    Assert.assertEquals("gamma", results.get(1).getValue("first"));
+  }
+
+  @Test
   public void testRowExceptionsProceedThroughAllRows() throws Exception {
     DirectiveConfig config =
         new DirectiveConfig(null, null, new JexlConfiguration(true, Collections.emptyList()));
